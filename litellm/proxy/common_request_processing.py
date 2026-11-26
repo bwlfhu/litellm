@@ -295,7 +295,7 @@ _CLIENT_DISCONNECTED_ERROR_INFORMATION: Final[StandardLoggingPayloadErrorInforma
 }
 
 
-def _withheld_provider_output(response: object) -> bool:
+def withheld_provider_output(response: object) -> bool:
     return getattr(response, "has_buffered_provider_output", False) is True
 
 
@@ -4380,6 +4380,7 @@ class ProxyBaseLLMRequestProcessing:
         client_disconnected: bool = False,
         user_api_key_dict: UserAPIKeyAuth | None = None,
         proxy_logging_obj: ProxyLogging | None = None,
+        release_reservation_if_unbilled: bool = False,
     ) -> None:
         with anyio.CancelScope(shield=True):
             should_record_client_disconnect: Final = client_disconnected or (not stream_completed)
@@ -4405,6 +4406,14 @@ class ProxyBaseLLMRequestProcessing:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(
                         request_data, response
                     )
+                if (
+                    release_reservation_if_unbilled
+                    and not success_event_owns_slot_release
+                    and user_api_key_dict is not None
+                ):
+                    from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
+
+                    await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
                 if (
                     not success_event_owns_slot_release
                     and proxy_logging_obj is not None
@@ -4515,12 +4524,6 @@ class ProxyBaseLLMRequestProcessing:
                         chunk, model_name, request_data.get("litellm_logging_obj")
                     )
 
-                # Set before the yield: an async generator suspends at the yield,
-                # so a GeneratorExit on client disconnect is raised there and any
-                # statement after the yield never runs. The slow-path hook is
-                # awaited above, so a cancellation during it still leaves this
-                # False and refunds. A keepalive ping carries no provider output,
-                # so it must not suppress that refund.
                 delivered_chunk = delivered_chunk or chunk != STREAM_SSE_KEEPALIVE_PING_BYTES
                 serialized = serialize_chunk(chunk)
                 recent_tail = advance_sse_tail(recent_tail, serialized)
@@ -4540,12 +4543,6 @@ class ProxyBaseLLMRequestProcessing:
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
             await close_guarded_stream(guarded_stream)
-            if not delivered_chunk and not _withheld_provider_output(response):
-                from litellm.proxy.spend_tracking.budget_reservation import (
-                    release_budget_reservation_on_cancel,
-                )
-
-                await release_budget_reservation_on_cancel(getattr(user_api_key_dict, "budget_reservation", None))
             raise
         except Exception as e:
             verbose_proxy_logger.exception(
@@ -4587,6 +4584,9 @@ class ProxyBaseLLMRequestProcessing:
                 client_disconnected=client_disconnected,
                 user_api_key_dict=user_api_key_dict,
                 proxy_logging_obj=proxy_logging_obj,
+                release_reservation_if_unbilled=client_disconnected
+                and not delivered_chunk
+                and not withheld_provider_output(response),
             )
 
     @staticmethod

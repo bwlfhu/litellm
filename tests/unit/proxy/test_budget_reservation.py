@@ -2819,9 +2819,7 @@ async def test_release_budget_reservation_on_cancel_gives_back_counter(
 ):
     counter_cache, key_cache = spend_counter_state
     proxy_logging_obj = ProxyLogging(user_api_key_cache=key_cache)
-    valid_token = UserAPIKeyAuth(
-        token="key-cancel-give-back", spend=0.0, max_budget=10.0
-    )
+    valid_token = UserAPIKeyAuth(token="key-cancel-give-back", spend=0.0, max_budget=10.0)
 
     with (
         patch(
@@ -2845,25 +2843,16 @@ async def test_release_budget_reservation_on_cancel_gives_back_counter(
             proxy_logging_obj=proxy_logging_obj,
         )
     assert reservation is not None
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-give-back"
-    ) == pytest.approx(3.0)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-give-back") == pytest.approx(3.0)
 
     await release_budget_reservation_on_cancel(reservation)
 
-    # the provider already received the input, so the reservation is reconciled
-    # to the input cost (0.5), not refunded to zero; the worst-case output
-    # reservation (3.0 -> 0.5) is released
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-give-back"
-    ) == pytest.approx(0.5)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-give-back") == pytest.approx(0.0)
     assert reservation["finalized"] is True
 
     # idempotent: a second cancel reconcile must not change the counter again
     await release_budget_reservation_on_cancel(reservation)
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-give-back"
-    ) == pytest.approx(0.5)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-give-back") == pytest.approx(0.0)
 
 
 @pytest.mark.asyncio
@@ -2872,9 +2861,7 @@ async def test_release_budget_reservation_on_cancel_noop_when_finalized(
 ):
     counter_cache, key_cache = spend_counter_state
     proxy_logging_obj = ProxyLogging(user_api_key_cache=key_cache)
-    valid_token = UserAPIKeyAuth(
-        token="key-cancel-finalized", spend=0.0, max_budget=10.0
-    )
+    valid_token = UserAPIKeyAuth(token="key-cancel-finalized", spend=0.0, max_budget=10.0)
 
     with patch(
         "litellm.proxy.spend_tracking.budget_reservation.estimate_request_max_cost",
@@ -2897,9 +2884,7 @@ async def test_release_budget_reservation_on_cancel_noop_when_finalized(
     await release_budget_reservation_on_cancel(reservation)
 
     # already reconciled by the success/failure path -> must stay untouched
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-finalized"
-    ) == pytest.approx(3.0)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-finalized") == pytest.approx(3.0)
 
 
 async def _reserve_for_stream(counter_cache, key_cache, proxy_logging_obj, token: str):
@@ -2926,9 +2911,7 @@ async def _reserve_for_stream(counter_cache, key_cache, proxy_logging_obj, token
             proxy_logging_obj=proxy_logging_obj,
         )
     assert reservation is not None
-    assert counter_cache.in_memory_cache.get_cache(
-        key=f"spend:key:{token}"
-    ) == pytest.approx(2.0)
+    assert counter_cache.in_memory_cache.get_cache(key=f"spend:key:{token}") == pytest.approx(2.0)
     valid_token.budget_reservation = reservation
     return valid_token, reservation
 
@@ -2954,7 +2937,7 @@ def _drive_streaming_cancel(valid_token, iterator_hook):
 
 
 @pytest.mark.asyncio
-async def test_streaming_cancel_before_any_chunk_reconciles_to_input_cost(
+async def test_streaming_cancel_before_any_chunk_releases_unbilled_cost(
     spend_counter_state,
 ):
     counter_cache, key_cache = spend_counter_state
@@ -2971,6 +2954,7 @@ async def test_streaming_cancel_before_any_chunk_reconciles_to_input_cost(
 
     generator, streaming_logging_obj = _drive_streaming_cancel(valid_token, cancel_before_chunk)
     received = []
+
     async def _drain():
         async for chunk in generator:
             received.append(chunk)
@@ -2979,11 +2963,7 @@ async def test_streaming_cancel_before_any_chunk_reconciles_to_input_cost(
         await _drain()
 
     assert received == []
-    # no chunk delivered, but the provider already received the input, so the
-    # reservation is reconciled to the input cost (0.5), not refunded to zero
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-no-chunk"
-    ) == pytest.approx(0.5)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-no-chunk") == pytest.approx(0.0)
     assert reservation["finalized"] is True
     streaming_logging_obj.arelease_max_parallel_requests_on_disconnect.assert_awaited_once()
 
@@ -3023,7 +3003,7 @@ async def test_streaming_cancel_after_chunk_keeps_reservation(
 
 
 @pytest.mark.asyncio
-async def test_streaming_cancel_after_only_keepalive_pings_reconciles_to_input_cost(
+async def test_streaming_cancel_after_only_keepalive_pings_releases_unbilled_cost(
     spend_counter_state,
 ):
     counter_cache, key_cache = spend_counter_state
@@ -3047,9 +3027,7 @@ async def test_streaming_cancel_after_only_keepalive_pings_reconciles_to_input_c
         await _drain()
 
     assert received == [STREAM_SSE_KEEPALIVE_PING_BYTES]
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-after-ping"
-    ) == pytest.approx(0.5)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-after-ping") == pytest.approx(0.0)
     assert reservation["finalized"] is True
 
 
@@ -3086,7 +3064,9 @@ async def test_streaming_cancel_while_holding_back_provider_output_keeps_reserva
         ]
     )
     response = await router._aanthropic_messages_streaming_iterator(
-        response=AnthropicMessagesStreamingResponse(completion_stream=held_back, hidden_params={"additional_headers": {}}),
+        response=AnthropicMessagesStreamingResponse(
+            completion_stream=held_back, hidden_params={"additional_headers": {}}
+        ),
         initial_kwargs={"model": "claude-haiku-4-5"},
     )
 
@@ -3118,9 +3098,7 @@ async def test_streaming_cancel_while_holding_back_provider_output_keeps_reserva
         await asyncio.wait_for(_drain(), timeout=5)
 
     assert received and received == [STREAM_SSE_KEEPALIVE_PING_BYTES] * len(received)
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-held-back"
-    ) == pytest.approx(2.0)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-held-back") == pytest.approx(2.0)
     assert reservation.get("finalized") is not True
 
 
@@ -3159,9 +3137,7 @@ async def test_streaming_cancel_in_slow_path_before_yield_refunds(spend_counter_
     streaming_logging_obj.arelease_max_parallel_requests_on_disconnect = AsyncMock()
     # On the slow path the per-chunk hook is awaited before the chunk is yielded
     # to the client; cancel there. Nothing has reached the client yet.
-    streaming_logging_obj.async_post_call_streaming_hook = AsyncMock(
-        side_effect=asyncio.CancelledError()
-    )
+    streaming_logging_obj.async_post_call_streaming_hook = AsyncMock(side_effect=asyncio.CancelledError())
 
     generator = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
         response=MagicMock(),
@@ -3175,6 +3151,7 @@ async def test_streaming_cancel_in_slow_path_before_yield_refunds(spend_counter_
     received = []
     # include_cost_in_streaming_usage forces fast_path off, so the hook above runs
     with patch.object(litellm, "include_cost_in_streaming_usage", True, create=True):
+
         async def _drain():
             async for chunk in generator:
                 received.append(chunk)
@@ -3183,11 +3160,7 @@ async def test_streaming_cancel_in_slow_path_before_yield_refunds(spend_counter_
             await _drain()
 
     assert received == []
-    # cancellation happened before any chunk reached the client, but the
-    # provider already received the input -> reconcile to the input cost (0.5)
-    assert counter_cache.in_memory_cache.get_cache(
-        key="spend:key:key-cancel-slowpath"
-    ) == pytest.approx(0.5)
+    assert counter_cache.in_memory_cache.get_cache(key="spend:key:key-cancel-slowpath") == pytest.approx(0.0)
     assert reservation["finalized"] is True
     streaming_logging_obj.arelease_max_parallel_requests_on_disconnect.assert_awaited_once()
 
@@ -3226,18 +3199,14 @@ async def test_streaming_disconnect_after_consuming_chunk_keeps_reservation(
 async def test_streaming_slow_path_processes_and_yields_chunk(spend_counter_state):
     counter_cache, key_cache = spend_counter_state
     proxy_logging_obj = ProxyLogging(user_api_key_cache=key_cache)
-    valid_token, _ = await _reserve_for_stream(
-        counter_cache, key_cache, proxy_logging_obj, "key-slowpath-ok"
-    )
+    valid_token, _ = await _reserve_for_stream(counter_cache, key_cache, proxy_logging_obj, "key-slowpath-ok")
 
     async def one_chunk(user_api_key_dict, response, request_data):
         yield {"content": "hi"}
 
     streaming_logging_obj = MagicMock()
     streaming_logging_obj.async_post_call_streaming_iterator_hook = one_chunk
-    streaming_logging_obj.async_post_call_streaming_hook = AsyncMock(
-        side_effect=lambda **kwargs: kwargs["response"]
-    )
+    streaming_logging_obj.async_post_call_streaming_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["response"])
 
     generator = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
         response=MagicMock(),

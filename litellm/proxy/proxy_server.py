@@ -451,6 +451,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     resolve_litellm_call_id,
     should_return_raw_model_name,
     ttft_keepalive_interval,
+    withheld_provider_output,
 )
 from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (
     AuthCacheInvalidationSubscriber,
@@ -10307,6 +10308,9 @@ async def async_data_generator(
             client_disconnected=client_disconnected,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
+            release_reservation_if_unbilled=client_disconnected
+            and not (error_state is not None and error_state.terminal_emitted)
+            and not withheld_provider_output(response),
         )
 
 
