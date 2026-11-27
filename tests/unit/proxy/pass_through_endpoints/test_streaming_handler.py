@@ -235,3 +235,62 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     partial_usage = logging_obj.record_partial_usage_for_failure.call_args.kwargs["usage"]
     assert partial_usage.completion_tokens > 100_000
     assert_loop_stayed_free(took, lags)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_error_frame_logs_failure_and_keeps_partial_usage():
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class Recorder(CustomLogger):
+        def __init__(self):
+            super().__init__()
+            self.failures = []
+            self.successes = []
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            self.failures.append(kwargs["standard_logging_object"])
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            self.successes.append(kwargs)
+
+    recorder = Recorder()
+    logging_obj = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="test-final-error-frame",
+        function_id="test-final-error-frame",
+        dynamic_async_failure_callbacks=[recorder],
+        dynamic_async_success_callbacks=[recorder],
+    )
+    start = {
+        "type": "message_start",
+        "message": {
+            "id": "msg_diag",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5",
+            "content": [],
+            "usage": {"input_tokens": 52, "output_tokens": 0},
+        },
+    }
+    error = {"type": "error", "error": {"type": "upstream_error", "message": "Upstream request failed"}}
+    wire = (
+        "event: message_start\ndata: " + json.dumps(start) + "\n\nevent: error\ndata: " + json.dumps(error) + "\n\n"
+    ).encode()
+    await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/v1/messages",
+        request_body={"model": "claude-sonnet-5", "stream": True},
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(),
+        raw_bytes=[wire[:43], wire[43:]],
+        end_time=datetime.now(),
+    )
+    assert len(recorder.failures) == 1
+    assert recorder.failures[0]["status"] == "failure"
+    assert recorder.failures[0]["prompt_tokens"] == 52
+    assert recorder.successes == []

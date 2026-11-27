@@ -332,6 +332,7 @@ class PassThroughStreamingHandler:
         from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
             is_message_stop_chunk,  # pyright: ignore[reportPrivateUsage]  # both native stream paths share terminal-event detection
             is_provider_error_chunk,  # pyright: ignore[reportPrivateUsage]  # provider errors must not become cache evidence
+            parse_anthropic_error_event,
         )
 
         # Transport reads can split event names and JSON payloads. Recognize terminal
@@ -347,6 +348,15 @@ class PassThroughStreamingHandler:
             and is_message_stop_chunk(complete_frames)
             and not is_provider_error_chunk(complete_frames)
         )
+        error_event: Final = parse_anthropic_error_event(complete_frames)
+        if endpoint_type == EndpointType.ANTHROPIC and error_event is not None:
+            await AnthropicPassthroughLoggingHandler.log_error_frame_as_failure(
+                attempt_logging_obj=litellm_logging_obj,
+                request_body=request_body,
+                all_chunks=(complete_frames,),
+                error_event=error_event,
+            )
+            return
         try:
             # TinyFish billing is owned by the detached poller; the $0 fallback below is only for streams with no run_id
             if endpoint_type == EndpointType.TINYFISH:

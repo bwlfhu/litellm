@@ -11,14 +11,14 @@ import respx
 
 import litellm
 import litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler as tinyfish_handler_module
-from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler import (
-    mark_sse_poller_spawned,
-    sse_poller_spawned,
-)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.pass_through.messages.streaming_iterator import aclose_superseded_attempt
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler import (
+    mark_sse_poller_spawned,
+    sse_poller_spawned,
+)
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
     PassThroughStreamingHandler,
 )
@@ -526,7 +526,7 @@ def test_convert_raw_bytes_survives_truncated_multibyte_sequence():
     of raising UnicodeDecodeError and dropping the whole request from SpendLogs."""
     # the 3-byte "☃" (E2 98 83) is cut after 2 bytes, leaving an invalid sequence
     # that strict utf-8 decode would raise on, discarding the message_delta line too
-    truncated_codepoint = "☃".encode("utf-8")[:2]
+    truncated_codepoint = "☃".encode()[:2]
     raw_bytes = [
         b'data: {"text": "' + truncated_codepoint,
         b'\ndata: {"type": "message_delta"}\n',
@@ -782,7 +782,11 @@ def _anthropic_completed_stream_tail() -> tuple[bytes, ...]:
         _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
         _anthropic_sse(
             "message_delta",
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 3},
+            },
         ),
         _anthropic_sse("message_stop", {"type": "message_stop"}),
     )
@@ -815,7 +819,9 @@ def _anthropic_stream_of(frames: tuple[bytes, ...]):
     "frames, billed",
     [
         pytest.param(
-            (_anthropic_message_start_frame(), _anthropic_overloaded_error_frame()), True, id="error-after-message-start"
+            (_anthropic_message_start_frame(), _anthropic_overloaded_error_frame()),
+            True,
+            id="error-after-message-start",
         ),
         pytest.param((_anthropic_overloaded_error_frame(),), False, id="error-frame-only"),
     ],
@@ -872,9 +878,7 @@ async def test_chunk_processor_logs_a_provider_error_frame_as_a_failure_when_clo
 
 
 @pytest.mark.asyncio
-async def test_chunk_processor_logs_a_stream_that_ended_at_the_provider_error_frame_through_the_success_route():
-    """A provider error frame that ends a stream nobody closed early is the request's final answer, and that
-    stream keeps logging the way it always has: once, through the success route, with the usage it carried."""
+async def test_chunk_processor_logs_a_final_provider_error_frame_as_failure():
     recorder = _EventRecorder()
     logging_obj = LiteLLMLoggingObj(
         model="claude-sonnet-5",
@@ -900,21 +904,18 @@ async def test_chunk_processor_logs_a_stream_that_ended_at_the_provider_error_fr
             url_route="/v1/messages",
         )
     ]
-    await _settle(recorder.success_kwargs)
+    await _settle(recorder.failure_kwargs)
 
     assert received == list(frames)
-    assert recorder.failure_kwargs == []
-    success_payload = recorder.success_kwargs[0]["standard_logging_object"]
-    assert success_payload["status"] == "success"
-    assert success_payload["prompt_tokens"] == 52
+    assert recorder.success_kwargs == []
+    failure_payload = recorder.failure_kwargs[0]["standard_logging_object"]
+    assert failure_payload["status"] == "failure"
+    assert failure_payload["prompt_tokens"] == 52
     assert logging_obj.model_call_details["prompt_cache_response_complete"] is False
 
 
 @pytest.mark.asyncio
 async def test_chunk_processor_bills_a_stream_the_client_closed_at_the_provider_error_frame():
-    """The Anthropic SDK raises on a provider `event: error` frame and drops the connection, so a non-retried
-    stream is closed at the frame by the client, not by a retry taking over. Its usage must still reach the
-    success route, or the tokens the provider billed never reach the key's spend."""
     recorder = _EventRecorder()
     logging_obj = LiteLLMLoggingObj(
         model="claude-sonnet-5",
@@ -940,12 +941,12 @@ async def test_chunk_processor_bills_a_stream_the_client_closed_at_the_provider_
         if b"event: error" in chunk:
             break
     await stream.aclose()
-    await _settle(recorder.success_kwargs)
+    await _settle(recorder.failure_kwargs)
 
-    assert recorder.failure_kwargs == []
-    success_payload = recorder.success_kwargs[0]["standard_logging_object"]
-    assert success_payload["status"] == "success"
-    assert success_payload["prompt_tokens"] == 52
+    assert recorder.success_kwargs == []
+    failure_payload = recorder.failure_kwargs[0]["standard_logging_object"]
+    assert failure_payload["status"] == "failure"
+    assert failure_payload["prompt_tokens"] == 52
 
 
 @pytest.mark.asyncio
