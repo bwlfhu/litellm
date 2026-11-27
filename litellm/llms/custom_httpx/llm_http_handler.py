@@ -2415,13 +2415,18 @@ class BaseLLMHTTPHandler:
         )
 
         # Prepare request body
-        request_body: Final = anthropic_messages_provider_config.transform_anthropic_messages_request(
+        provider_request_body: Final = anthropic_messages_provider_config.transform_anthropic_messages_request(
             model=model,
             messages=messages,
             anthropic_messages_optional_request_params=request_params,
             litellm_params=litellm_params,
             headers=headers,
         )
+        from litellm.llms.anthropic.pass_through.messages.request_compatibility import (
+            normalize_ent_disabled_thinking_effort,
+        )
+
+        request_body: Final = normalize_ent_disabled_thinking_effort(provider_request_body, api_base)
         tool_shape_call_id: Final = getattr(logging_obj, "litellm_call_id", None)
         log_tool_request_shape(
             tools=request_body.get("tools"),
