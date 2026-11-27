@@ -973,8 +973,12 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
     tier_rates: Final = inherit_configured and service_tier != "default"
     input_rate: Final = configured_prices[f"input_cost_per_token_{service_tier}"] if tier_rates else 0.01
     output_rate: Final = configured_prices[f"output_cost_per_token_{service_tier}"] if tier_rates else 0.02
-    effective_input: Final = 0.0 if override == "input_cost_per_token_priority" and service_tier == "priority" else input_rate
-    cache_rate: Final = 0.0 if override == "cache_read_input_token_cost" else (0.001 if inherit_configured else effective_input)
+    effective_input: Final = (
+        0.0 if override == "input_cost_per_token_priority" and service_tier == "priority" else input_rate
+    )
+    cache_rate: Final = (
+        0.0 if override == "cache_read_input_token_cost" else (0.001 if inherit_configured else effective_input)
+    )
     assert completion_cost(
         model=model,
         completion_response=ModelResponse(
@@ -3444,7 +3448,9 @@ def test_price_data_reload_refreshes_the_cached_model_group_and_deployment_info(
     assert router.cached_deployment_model_info("dep-a", "openai/gpt-4o")["input_cost_per_token"] == new_price
 
 
-def test_price_data_reload_keeps_geo_deployments_priced_while_requests_register_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_price_data_reload_keeps_geo_deployments_priced_while_requests_register_pricing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     catalog: Final = litellm.get_model_cost_map(url="")
     monkeypatch.setattr(litellm, "model_cost", dict(catalog))
@@ -3828,3 +3834,27 @@ def test_router_capacity_reads_a_model_info_base_model_before_a_litellm_params_o
     assert _effective_max_input_tokens(router) == 1024
     assert _deployments_allowed_for_2048_input_tokens(router) == 0
     _invalidate_model_cost_lowercase_map()
+
+
+@pytest.mark.parametrize("declared_limit", (128, 256))
+def test_pre_call_context_check_keeps_declared_limit_for_an_unmapped_backend(declared_limit):
+    router = Router(model_list=[], enable_pre_call_checks=True)
+    deployment = {
+        "model_name": "unmapped-context-check",
+        "litellm_params": {"model": "anthropic/unmapped-context-check-backend", "api_key": "fake"},
+        "model_info": {"id": "unmapped-context-check", "max_input_tokens": declared_limit},
+    }
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router._pre_call_checks(
+            model="unmapped-context-check",
+            healthy_deployments=[deployment],
+            messages=[{"role": "user", "content": "diagnostic"}],
+            input_token_count=declared_limit + 1,
+        )
+    allowed = router._pre_call_checks(
+        model="unmapped-context-check",
+        healthy_deployments=[deployment],
+        messages=[{"role": "user", "content": "diagnostic"}],
+        input_token_count=declared_limit - 1,
+    )
+    assert allowed == [deployment]
