@@ -2,6 +2,8 @@
 
 2026-11-28 在 LiteLLM Redis SSD 迁移完成后评估。仅执行只读检查，未修改 PDEP 的数据库、部署、存储卷或备份。PMS 和 PM-Agent 未迁移
 
+后续按用户选择已将数据库迁往 `/data`，执行和验证结果见 [PDEP_DATA_MIGRATION.zh-CN.md](PDEP_DATA_MIGRATION.zh-CN.md)。本文保留迁移前的评估依据
+
 ## 结论
 
 PDEP 数据库可以迁到 `/data`，容量和本地存储条件满足要求。将其从繁忙 RAID1 分流到较空闲的磁盘，有望减少共享队列等待，但目标仍是机械盘，不能承诺达到 SSD 的延迟，也不能用当前轻负载平均值预测迁入后的延迟
