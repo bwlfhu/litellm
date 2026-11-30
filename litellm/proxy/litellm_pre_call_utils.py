@@ -523,6 +523,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "guardrail_scan_ids",
     "guardrail_scan_metadata",
     "routing_decision",
+    "_litellm_routing_stats_metadata",
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     "pillar_response_headers",
     "_guardrail_pipelines",

@@ -458,6 +458,23 @@ def update_kwargs_with_deployment(
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
     )
+    model_group: Final = metadata.get("model_group")
+    access_groups: Final = model_info.get("access_groups")
+    model_id: Final = model_info.get("id")
+    if (
+        model_id is not None
+        and isinstance(model_group, str)
+        and isinstance(access_groups, list)
+        and access_groups
+        and isinstance(access_groups[0], str)
+        and access_groups[0]
+    ):
+        kwargs["_litellm_routing_stats_metadata"] = {
+            "model_id": str(model_id),
+            "model_group": model_group,
+            "channel": access_groups[0],
+            "api_base": deployment_api_base,
+        }
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:

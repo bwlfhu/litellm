@@ -267,6 +267,23 @@ async def test_a_baggage_stamp_records_the_serving_deployment_tags(make_core: Ma
     assert metadata["tags"] == ["t1", "t2", "b1"]
 
 
+async def test_a_routed_attempt_carries_the_selected_deployment_routing_snapshot(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "d1", model_info={"access_groups": ["primary-channel"]})]
+    )
+
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert host.calls[0].kwargs["_litellm_routing_stats_metadata"] == {
+        "model_id": "d1",
+        "model_group": "g",
+        "channel": "primary-channel",
+        "api_base": None,
+    }
+
+
 @pytest.mark.parametrize(
     ("request_extra", "injected"),
     [

@@ -55,7 +55,12 @@ async def test_add_litellm_data_to_request_thread_endpoint(endpoint, mock_reques
     )
     proxy_config = Mock()
 
-    data = {}
+    data = {
+        "_litellm_routing_stats_metadata": {
+            "model_id": "deployment-id",
+            "channel": "team-channel",
+        }
+    }
     await add_litellm_data_to_request(
         data, mock_request, user_api_key_dict, proxy_config
     )
@@ -86,6 +91,7 @@ async def test_add_litellm_data_to_request_non_thread_endpoint(endpoint, mock_re
 
     assert "metadata" in data
     assert "litellm_metadata" not in data
+    assert "_litellm_routing_stats_metadata" not in data
 
 
 # test adding traceparent

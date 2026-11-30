@@ -196,6 +196,8 @@ from litellm.proxy.common_utils.token_count_settings import (
     resolve_token_count_settings,
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
+from litellm.proxy.observability.observability_endpoints import router as observability_router
+from litellm.proxy.observability.routing_stats import initialize_routing_stats
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories import database as database_runtime
@@ -11412,6 +11414,8 @@ class ProxyStartupEvent:
         """Initialize logging and alerting on startup"""
         ## COST TRACKING ##
         cost_tracking()
+
+        initialize_routing_stats(redis_cache=redis_usage_cache)
 
         proxy_logging_obj.startup_event(llm_router=llm_router, redis_usage_cache=redis_usage_cache)
 
@@ -23142,6 +23146,7 @@ app.include_router(organization_router)
 app.include_router(customer_router)
 app.include_router(management_v1_router)
 app.include_router(spend_management_router)
+app.include_router(observability_router)
 app.include_router(caching_router)
 app.include_router(analytics_router)
 app.include_router(callback_management_endpoints_router)
