@@ -7,6 +7,8 @@ Normalizes non-spec-compliant tool_call chunks from the ChatGPT backend API.
 from collections.abc import Awaitable
 from typing import Final, Protocol
 
+from pydantic import TypeAdapter
+
 from litellm.types.utils import (
     ChatCompletionDeltaCustomToolCall,
     ChatCompletionDeltaToolCall,
@@ -21,6 +23,9 @@ class ChatGPTChunkStream(Protocol):
     def __next__(self) -> ModelResponseStream: ...
 
     def __anext__(self) -> Awaitable[ModelResponseStream]: ...
+
+
+_DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 
 
 def _first_choice_delta(chunk: ModelResponseStream) -> Delta | None:
@@ -43,12 +48,11 @@ class ChatGPTToolCallNormalizer:
     def __init__(self, stream: ChatGPTChunkStream):
         self._stream: Final = stream
         self._seen_ids: dict[str, int] = {}  # tool_call_id -> assigned_index
-        self._source_indexes: dict[int, int | None] = {}
         self._next_index: int = 0
         self._last_id: str | None = None  # tracks which tool call the next delta belongs to
 
     def __getattr__(self, name: str) -> object:
-        return getattr(self._stream, name)
+        return _DELEGATED_ATTRIBUTE.validate_python(getattr(self._stream, name))
 
     def __iter__(self) -> "ChatGPTToolCallNormalizer":
         return self
@@ -83,14 +87,8 @@ class ChatGPTToolCallNormalizer:
         for tc in delta.tool_calls:
             if tc.id and tc.id not in self._seen_ids:
                 # New tool call — assign correct index
-                source_index = tc.index
-                normalized_index = self._next_index
-                self._seen_ids[tc.id] = normalized_index
-                if source_index in self._source_indexes:
-                    self._source_indexes[source_index] = None
-                else:
-                    self._source_indexes[source_index] = normalized_index
-                tc.index = normalized_index
+                self._seen_ids[tc.id] = self._next_index
+                tc.index = self._next_index
                 self._last_id = tc.id
                 self._next_index += 1
                 normalized.append(tc)
@@ -99,10 +97,7 @@ class ChatGPTToolCallNormalizer:
                 continue
             else:
                 # Continuation delta (id=None) — fix index
-                source_index = self._source_indexes.get(tc.index)
-                if source_index is not None:
-                    tc.index = source_index
-                elif self._last_id:
+                if self._last_id:
                     tc.index = self._seen_ids[self._last_id]
                 normalized.append(tc)
 

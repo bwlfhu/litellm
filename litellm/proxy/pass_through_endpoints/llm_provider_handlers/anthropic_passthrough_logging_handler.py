@@ -1,8 +1,7 @@
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
-from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -11,18 +10,19 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
-from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import (
-    get_custom_pricing_provider,
-    use_custom_pricing_for_model,
+from litellm.litellm_core_utils.core_helpers import (
+    json_contains,
+    native_messages_reported_cost,
+    override_stamped_response_cost,
+    response_cost_in_hidden_params,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
 from litellm.llms.anthropic import get_anthropic_config
-from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
-from litellm.llms.anthropic.pass_through.stream_assembly import (
+from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
     build_complete_streaming_response_legacy,
     build_usage_only_response_from_chunks,
@@ -30,6 +30,7 @@ from litellm.llms.anthropic.pass_through.stream_assembly import (
     split_sse_chunk_into_events,
 )
 from litellm.llms.bedrock.common_utils import BEDROCK_INVOKE_TRACE_FIELD
+from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
@@ -48,7 +49,6 @@ from litellm.types.utils import (
     TextCompletionResponse,
     Usage,
 )
-from litellm.utils import is_tool_diagnostics_enabled, log_anthropic_response_shape
 
 if TYPE_CHECKING:
     from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
@@ -59,11 +59,12 @@ else:
     EndpointType = Any
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _event_payload(event: str) -> Mapping[str, object] | None:
     data_lines: Final = tuple(
-        line.strip()[len("data:") :].strip() for line in event.splitlines() if line.strip().startswith("data:")
+        line.strip()[len("data:") :].strip() for line in split_sse_lines(event) if line.strip().startswith("data:")
     )
     if not data_lines or data_lines[0] in ("", "[DONE]"):
         return None
@@ -82,6 +83,26 @@ def _bedrock_trace_payload(all_chunks: Sequence[str | bytes]) -> Mapping[str, ob
     return next(
         (payload for payload in payloads if payload is not None and BEDROCK_INVOKE_TRACE_FIELD in payload), None
     )
+
+
+def _message_delta_usages(all_chunks: Sequence[str | bytes]) -> Iterator[object]:
+    for chunk in reversed(all_chunks):
+        yield from (
+            payload.get("usage")
+            for payload in map(_event_payload, reversed(split_sse_chunk_into_events(chunk)))
+            if payload is not None and payload.get("type") == "message_delta"
+        )
+
+
+def _stamp_reported_stream_cost(
+    response: ModelResponse, all_chunks: Sequence[str | bytes], logging_obj: LiteLLMLoggingObj
+) -> None:
+    """The final ``message_delta`` is where a provider that prices its own responses reports the cost."""
+    provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
+    costs: Final = (native_messages_reported_cost(usage, provider) for usage in _message_delta_usages(all_chunks))
+    reported: Final = next((cost for cost in costs if cost is not None), None)
+    if reported is not None:
+        override_stamped_response_cost(response, reported)
 
 
 class AnthropicPassthroughLoggingHandler:
@@ -254,6 +275,7 @@ class AnthropicPassthroughLoggingHandler:
         )
         if not isinstance(response, ModelResponse):
             return response
+        _stamp_reported_stream_cost(response, all_chunks, litellm_logging_obj)
         recovered_usage: Final = AnthropicPassthroughLoggingHandler._recover_interrupted_stream_output_tokens(
             response=response, all_chunks=all_chunks, model=model
         )
@@ -287,26 +309,6 @@ class AnthropicPassthroughLoggingHandler:
         )
 
     @staticmethod
-    async def log_error_frame_as_failure(
-        attempt_logging_obj: LiteLLMLoggingObj,
-        request_body: Mapping[str, object],
-        all_chunks: Sequence[str | bytes],
-        error_event: tuple[str, str, int],
-    ) -> None:
-        """A stream closed at the provider's `event: error` frame is one failed attempt of the request: it logs
-        through the attempt-scoped copy its caller took at the close, so the usage it consumed never reaches
-        the success log of the attempt the router opens in its place."""
-        error_type, message, status_code = error_event
-        await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
-            litellm_logging_obj=attempt_logging_obj, request_body=request_body, all_chunks=all_chunks
-        )
-        await attempt_logging_obj.dispatch_failure_handlers(
-            anthropic_error_frame_exception(error_type, message, status_code, str(attempt_logging_obj.model)),
-            "",
-            prefer_async_handlers=True,
-        )
-
-    @staticmethod
     def _cost_partial_stream_or_zero(
         partial_response: ModelResponse | TextCompletionResponse, model: str, logging_obj: LiteLLMLoggingObj
     ) -> float:
@@ -332,22 +334,27 @@ class AnthropicPassthroughLoggingHandler:
     ) -> float:
         if logging_obj.model_call_details.get("cache_hit") is True:
             return 0.0
-        custom_llm_provider: Final = get_custom_pricing_provider(
-            litellm_params=(logging_obj.litellm_params if hasattr(logging_obj, "litellm_params") else None),
-            custom_llm_provider=logging_obj.model_call_details.get("custom_llm_provider"),
-        )
+        custom_llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
         model_for_cost: Final = (
             f"{custom_llm_provider}/{model}"
             if custom_llm_provider and not model.startswith(f"{custom_llm_provider}/")
             else model
         )
+        custom_pricing: Final = use_custom_pricing_for_model(
+            litellm_params=(logging_obj.litellm_params if hasattr(logging_obj, "litellm_params") else None)
+        )
+        reported_cost: Final = (
+            response_cost_in_hidden_params(litellm_model_response)
+            if isinstance(litellm_model_response, ModelResponse)
+            else None
+        )
+        if reported_cost is not None and not custom_pricing:
+            return reported_cost
         return litellm.completion_cost(
             completion_response=litellm_model_response,
             model=model_for_cost,
             custom_llm_provider=custom_llm_provider,
-            custom_pricing=use_custom_pricing_for_model(
-                litellm_params=(logging_obj.litellm_params if hasattr(logging_obj, "litellm_params") else None)
-            ),
+            custom_pricing=custom_pricing,
             router_model_id=logging_obj.get_router_model_id(),
         )
 
@@ -358,7 +365,7 @@ class AnthropicPassthroughLoggingHandler:
     ) -> str | None:
         for raw in all_chunks:
             text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-            for line in text.splitlines():
+            for line in split_sse_lines(text):
                 if not line.startswith("data:"):
                     continue
                 try:
@@ -398,7 +405,7 @@ class AnthropicPassthroughLoggingHandler:
         """
         for raw in reversed(all_chunks):
             text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-            for line in reversed(text.splitlines()):
+            for line in reversed(split_sse_lines(text)):
                 if not line.startswith("data:"):
                     continue
                 try:
@@ -490,9 +497,6 @@ class AnthropicPassthroughLoggingHandler:
                 litellm_model_response=litellm_model_response, model=model, logging_obj=logging_obj
             )
 
-            hidden_params: Final = getattr(litellm_model_response, "_hidden_params", None)
-            if isinstance(hidden_params, dict):
-                hidden_params["response_cost"] = response_cost
             kwargs["response_cost"] = response_cost
             kwargs["model"] = model
             # the pass-through success path reads spend from
@@ -550,21 +554,6 @@ class AnthropicPassthroughLoggingHandler:
         complete_streaming_response: Final = AnthropicPassthroughLoggingHandler._build_streaming_response_for_logging(
             litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=all_chunks, model=model
         )
-        if is_tool_diagnostics_enabled():
-            response_content, response_stop_reason = (
-                AnthropicPassthroughLoggingHandler._extract_response_shape_from_sse(all_chunks)
-            )
-            response_call_id: Final = getattr(litellm_logging_obj, "litellm_call_id", None)
-            response_provider: Final = litellm_logging_obj.model_call_details.get("custom_llm_provider")
-            log_anthropic_response_shape(
-                content=response_content,
-                stop_reason=response_stop_reason,
-                model=model,
-                custom_llm_provider=response_provider if isinstance(response_provider, str) else None,
-                call_id=response_call_id if isinstance(response_call_id, str) else None,
-                stream=True,
-            )
-
         if complete_streaming_response is None:
             verbose_proxy_logger.error(
                 "Unable to build complete streaming response for Anthropic passthrough endpoint, not logging..."
@@ -590,72 +579,6 @@ class AnthropicPassthroughLoggingHandler:
         }
 
     _handle_logging_anthropic_collected_chunks = handle_logging_anthropic_collected_chunks
-
-    @staticmethod
-    def _extract_response_shape_from_sse(
-        all_chunks: Sequence[str | bytes],
-    ) -> tuple[tuple[Mapping[str, str], ...], str | None]:
-        raw_events: Final = chain.from_iterable(
-            AnthropicPassthroughLoggingHandler._split_sse_chunk_into_events(chunk) for chunk in all_chunks
-        )
-        matching_events: Final = (
-            event for event in raw_events if '"content_block_start"' in event or '"message_delta"' in event
-        )
-        relevant_events: Final = tuple(
-            filter(None, map(AnthropicPassthroughLoggingHandler._extract_response_shape_sse_data, matching_events))
-        )
-        content: Final = tuple(
-            {"type": value}
-            for event in relevant_events
-            if (
-                value := AnthropicPassthroughLoggingHandler._response_shape_field(
-                    event, "content_block_start", "content_block", "type"
-                )
-            )
-            is not None
-        )
-        stop_reasons: Final = tuple(
-            value
-            for event in relevant_events
-            if (
-                value := AnthropicPassthroughLoggingHandler._response_shape_field(
-                    event, "message_delta", "delta", "stop_reason"
-                )
-            )
-            is not None
-        )
-        return content, stop_reasons[-1] if stop_reasons else None
-
-    @staticmethod
-    def _response_shape_field(event: Mapping[str, object], kind: str, container_key: str, field: str) -> str | None:
-        if event.get("type") != kind:
-            return None
-        container: Final = event.get(container_key)
-        if not isinstance(container, dict):
-            return None
-        value: Final = TypeAdapter(Mapping[str, object]).validate_python(container).get(field)
-        return value if isinstance(value, str) else None
-
-    @staticmethod
-    def _extract_response_shape_sse_data(event_str: str) -> Mapping[str, object] | None:
-        """Parse one SSE object for redacted response-shape diagnostics."""
-        for line in event_str.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("data:"):
-                continue
-            payload = stripped[len("data:") :].strip()
-            if not payload or payload == "[DONE]":
-                return None
-            try:
-                decoded = cast(object, json.loads(payload))  # cast-ok: JSON is validated below before field access
-            except (ValueError, TypeError):
-                return None
-            return (
-                cast(dict[str, object], decoded)  # cast-ok: guarded JSON object from an untyped SSE payload
-                if isinstance(decoded, dict)
-                else None
-            )
-        return None
 
     _split_sse_chunk_into_events = staticmethod(split_sse_chunk_into_events)
     build_complete_streaming_response = staticmethod(build_complete_streaming_response)
@@ -688,10 +611,10 @@ class AnthropicPassthroughLoggingHandler:
         from litellm.types.utils import Choices, SpecialEnums
 
         try:
-            _json_response: Final = httpx_response.json()
+            _json_response: Final = _DECODED_JSON.validate_python(httpx_response.json())
 
             # Only handle successful batch job creation (POST requests with 201 status)
-            if httpx_response.status_code == 200 and "id" in _json_response:
+            if httpx_response.status_code == 200 and json_contains(_json_response, "id"):
                 # Transform Anthropic response to LiteLLM batch format
                 anthropic_batches_config: Final = AnthropicBatchesConfig()
                 litellm_batch_response: Final = anthropic_batches_config.transform_retrieve_batch_response(
@@ -705,7 +628,7 @@ class AnthropicPassthroughLoggingHandler:
                 litellm_batch_response.status = "validating"
 
                 # Extract batch ID from the response
-                batch_id: Final = _json_response.get("id", "")
+                batch_id: Final = litellm_batch_response.id
 
                 # Get model from request body (batch response doesn't include model)
                 request_body = request_body or {}
@@ -948,8 +871,7 @@ class AnthropicPassthroughLoggingHandler:
 
         if llm_router is not None:
             # Try to find the model in the router by the model name
-            # Use the existing get_model_ids method from router
-            model_ids: Final = llm_router.get_model_ids(model_name=model_name)
+            model_ids: Final = llm_router.registry().names(model_name, kind="ids")
             if model_ids and len(model_ids) > 0:
                 # Use the first model ID found
                 actual_model_id = model_ids[0]

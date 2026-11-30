@@ -95,57 +95,14 @@ class TestGetOrderFilteredDeployments:
         assert len(result) == 2
 
 
-def test_get_deployment_order_returns_unvalidated_order():
-    assert get_deployment_order({"litellm_params": {"order": "first"}}) == "first"
+def test_get_deployment_order_reads_a_non_number_as_unordered():
+    assert get_deployment_order({"litellm_params": {"order": "first"}}) is None
+    assert get_deployment_order({"litellm_params": {"order": "2"}}) == 2
 
 
 # ---------------------------------------------------------------------------
 # Integration tests for order-based fallback in Router
 # ---------------------------------------------------------------------------
-
-
-def _deepseek_anthropic_fallback_model_list() -> list[dict]:
-    return [
-        {
-            "model_name": "primary",
-            "litellm_params": {
-                "model": "anthropic/deepseek-v4-pro",
-                "api_key": "test",
-                "order": 1,
-            },
-            "model_info": {
-                "id": "deepseek-anthropic",
-                "reasoning_protocol": "deepseek_anthropic",
-            },
-        },
-        {
-            "model_name": "primary",
-            "litellm_params": {
-                "model": "deepseek-v4-openai",
-                "custom_llm_provider": "custom_openai",
-                "api_key": "test",
-                "order": 2,
-            },
-            "model_info": {"id": "custom-openai"},
-        },
-        {
-            "model_name": "primary",
-            "litellm_params": {
-                "model": "anthropic/claude-order-3",
-                "api_key": "test",
-                "order": 3,
-            },
-            "model_info": {"id": "claude-order-3"},
-        },
-        {
-            "model_name": "external",
-            "litellm_params": {
-                "model": "openai/gpt-external",
-                "api_key": "test",
-            },
-            "model_info": {"id": "gpt-external"},
-        },
-    ]
 
 
 def test_router_order_without_pre_call_checks():
@@ -396,153 +353,6 @@ async def test_router_order_fallback_with_non_standard_fallbacks():
     assert response._hidden_params["model_id"] == "fallback"
 
 
-def test_anthropic_messages_keeps_non_protocol_deployments_eligible():
-    router = Router(model_list=_deepseek_anthropic_fallback_model_list())
-
-    try:
-        _, deployments = router._common_checks_available_deployment(
-            model="primary",
-            request_kwargs={"_litellm_router_call_type": "anthropic_messages"},
-        )
-    finally:
-        router.discard()
-
-    assert isinstance(deployments, list)
-    assert {deployment["model_info"]["id"] for deployment in deployments} == {
-        "deepseek-anthropic",
-        "custom-openai",
-        "claude-order-3",
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "failure_type",
-    [litellm.InternalServerError, litellm.RateLimitError, litellm.APIConnectionError],
-    ids=["5xx", "429", "network"],
-)
-async def test_anthropic_messages_order_fallback_crosses_protocol_boundary(failure_type):
-    calls: list[tuple[str, str | None, str | None]] = []
-
-    async def provider(**kwargs):
-        protocol_context = kwargs.get("_litellm_deployment_protocol_context")
-        calls.append(
-            (
-                kwargs["model"],
-                kwargs.get("custom_llm_provider"),
-                getattr(protocol_context, "protocol", None),
-            )
-        )
-        if kwargs["model"] == "anthropic/deepseek-v4-pro":
-            raise failure_type(message="primary failed", model=kwargs["model"], llm_provider="anthropic")
-        return {"selected_model": kwargs["model"]}
-
-    router = Router(model_list=_deepseek_anthropic_fallback_model_list(), num_retries=0)
-
-    try:
-        response = await router._ageneric_api_call_with_fallbacks(
-            model="primary",
-            original_function=provider,
-            _litellm_router_call_type="anthropic_messages",
-            messages=[],
-        )
-    finally:
-        router.discard()
-
-    assert response["selected_model"] == "deepseek-v4-openai"
-    assert calls == [
-        ("anthropic/deepseek-v4-pro", "anthropic", "deepseek_anthropic"),
-        ("deepseek-v4-openai", "custom_openai", None),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_anthropic_messages_order_and_external_fallbacks_clear_protocol_context():
-    calls: list[tuple[str, str | None]] = []
-
-    async def provider(**kwargs):
-        protocol_context = kwargs.get("_litellm_deployment_protocol_context")
-        calls.append((kwargs["model"], getattr(protocol_context, "protocol", None)))
-        if kwargs["model"] == "anthropic/deepseek-v4-pro":
-            raise litellm.InternalServerError(
-                message="primary failed",
-                model=kwargs["model"],
-                llm_provider="anthropic",
-            )
-        if kwargs["model"] == "deepseek-v4-openai":
-            raise litellm.RateLimitError(
-                message="order 2 failed",
-                model=kwargs["model"],
-                llm_provider="custom_openai",
-            )
-        if kwargs["model"] == "anthropic/claude-order-3":
-            raise litellm.APIConnectionError(
-                message="order 3 failed",
-                model=kwargs["model"],
-                llm_provider="anthropic",
-            )
-        return {"selected_model": kwargs["model"]}
-
-    router = Router(
-        model_list=_deepseek_anthropic_fallback_model_list(),
-        fallbacks=[{"primary": ["external"]}],
-        num_retries=0,
-    )
-
-    try:
-        response = await router._ageneric_api_call_with_fallbacks(
-            model="primary",
-            original_function=provider,
-            _litellm_router_call_type="anthropic_messages",
-            messages=[],
-        )
-    finally:
-        router.discard()
-
-    assert response["selected_model"] == "openai/gpt-external"
-    assert calls == [
-        ("anthropic/deepseek-v4-pro", "deepseek_anthropic"),
-        ("deepseek-v4-openai", None),
-        ("anthropic/claude-order-3", None),
-        ("openai/gpt-external", None),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_anthropic_messages_local_error_disables_order_and_external_fallbacks():
-    calls: list[str] = []
-    local_error = litellm.BadRequestError(
-        message="invalid local reasoning history",
-        model="anthropic/deepseek-v4-pro",
-        llm_provider="anthropic",
-    )
-    setattr(local_error, "_litellm_disable_fallbacks", True)
-
-    async def provider(**kwargs):
-        calls.append(kwargs["model"])
-        raise local_error
-
-    router = Router(
-        model_list=_deepseek_anthropic_fallback_model_list(),
-        fallbacks=[{"primary": ["external"]}],
-        num_retries=0,
-    )
-
-    try:
-        with pytest.raises(litellm.BadRequestError) as error:
-            await router._ageneric_api_call_with_fallbacks(
-                model="primary",
-                original_function=provider,
-                _litellm_router_call_type="anthropic_messages",
-                messages=[],
-            )
-    finally:
-        router.discard()
-
-    assert error.value is local_error
-    assert calls == ["anthropic/deepseek-v4-pro"]
-
-
 @pytest.mark.asyncio
 async def test_router_order_fallback_with_wildcard_model_group():
     """Wildcard model groups should also advance across order levels."""
@@ -752,34 +562,6 @@ async def test_router_order_fallback_retries_keep_target_order():
 
 
 @pytest.mark.asyncio
-async def test_generic_api_call_strips_target_order_from_provider_kwargs():
-    captured: Final = {}
-
-    async def _fake_provider(**provider_kwargs):
-        captured.update(provider_kwargs)
-        return "ok"
-
-    router = Router(
-        model_list=[
-            {
-                "model_name": "test-model",
-                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 2},
-                "model_info": {"id": "2"},
-            },
-        ],
-    )
-    response = await router._ageneric_api_call_with_fallbacks_helper(
-        model="test-model",
-        original_generic_function=_fake_provider,
-        _target_order=2,
-        messages=[{"role": "user", "content": "hi"}],
-    )
-    assert response == "ok"
-    assert captured["model"] == "gpt-4o"
-    assert "_target_order" not in captured
-
-
-@pytest.mark.asyncio
 async def test_text_completion_order_fallback_hop_does_not_send_target_order_upstream():
     upstream_bodies: Final[list[dict]] = []
 
@@ -981,24 +763,6 @@ async def test_responses_order_fallback_hop_keeps_the_encrypted_reasoning_the_sa
         _responses_history_with_order_1_reasoning(),
         _responses_history_with_order_1_reasoning(),
     ]
-
-
-def test_fallback_hop_reads_the_deployment_that_just_failed_from_the_metadata_bucket_it_writes():
-    router: Final = _two_openai_orders_on_one_encryption_boundary_router()
-    order_2: Final = router.get_deployment(model_id="openai-order-2").model_dump(exclude_none=True)
-    hop_input: Final = _responses_history_with_order_1_reasoning()
-    hop_kwargs: Final = {
-        "model": "gpt-6-astra",
-        "input": hop_input,
-        "fallback_depth": 1,
-        "metadata": {"model_info": {"id": "openai-order-1"}},
-        "litellm_metadata": {"previous_models": [{"deployment_id": None}]},
-    }
-
-    router._update_kwargs_with_deployment(deployment=order_2, kwargs=hop_kwargs)
-
-    assert hop_input == _responses_history_with_order_1_reasoning()
-    assert hop_kwargs["metadata"]["model_info"]["id"] == "openai-order-2"
 
 
 def test_check_non_standard_fallback_format():

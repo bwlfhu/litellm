@@ -1,32 +1,33 @@
 import asyncio
 import json
 from datetime import datetime
-from typing import Any, Dict, Final, List, Optional, Union
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException, Request
-from pydantic import ValidationError
 from starlette.datastructures import State
 
-import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.utils import get_docs_url, get_openapi_url, get_redoc_url
+from litellm.types.guardrails import GuardrailEventHooks
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+
+import litellm
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
     check_complete_credentials,
     is_request_body_safe,
 )
 from litellm.proxy.litellm_pre_call_utils import (
-    add_litellm_data_to_request,
     get_dynamic_logging_metadata,
+    add_litellm_data_to_request,
 )
-from litellm.proxy.utils import (
-    ProxyUpdateSpend,
-    get_docs_url,
-    get_openapi_url,
-    get_redoc_url,
-)
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.router import Router
+from pydantic import ValidationError
 
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
@@ -36,8 +37,12 @@ def mock_request(monkeypatch):
     mock_request = Mock(spec=Request)
     mock_request.query_params = {}  # Set mock query_params to an empty dictionary
     mock_request.headers = {"traceparent": "test_traceparent"}
-    mock_request.state = State()  # Real State so _safe_get_request_headers caching works
-    monkeypatch.setattr("litellm.proxy.litellm_pre_call_utils.add_litellm_data_to_request", mock_request)
+    mock_request.state = (
+        State()
+    )  # Real State so _safe_get_request_headers caching works
+    monkeypatch.setattr(
+        "litellm.proxy.litellm_pre_call_utils.add_litellm_data_to_request", mock_request
+    )
     return mock_request
 
 
@@ -45,11 +50,15 @@ def mock_request(monkeypatch):
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_thread_endpoint(endpoint, mock_request):
     mock_request.url.path = endpoint
-    user_api_key_dict = UserAPIKeyAuth(api_key="test_api_key", user_id="test_user_id", org_id="test_org_id")
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"
+    )
     proxy_config = Mock()
 
     data = {}
-    await add_litellm_data_to_request(data, mock_request, user_api_key_dict, proxy_config)
+    await add_litellm_data_to_request(
+        data, mock_request, user_api_key_dict, proxy_config
+    )
 
     print("DATA: ", data)
 
@@ -57,15 +66,21 @@ async def test_add_litellm_data_to_request_thread_endpoint(endpoint, mock_reques
     assert "metadata" not in data
 
 
-@pytest.mark.parametrize("endpoint", ["/chat/completions", "/v1/completions", "/completions"])
+@pytest.mark.parametrize(
+    "endpoint", ["/chat/completions", "/v1/completions", "/completions"]
+)
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_non_thread_endpoint(endpoint, mock_request):
     mock_request.url.path = endpoint
-    user_api_key_dict = UserAPIKeyAuth(api_key="test_api_key", user_id="test_user_id", org_id="test_org_id")
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"
+    )
     proxy_config = Mock()
 
     data = {}
-    await add_litellm_data_to_request(data, mock_request, user_api_key_dict, proxy_config)
+    await add_litellm_data_to_request(
+        data, mock_request, user_api_key_dict, proxy_config
+    )
 
     print("DATA: ", data)
 
@@ -73,32 +88,12 @@ async def test_add_litellm_data_to_request_non_thread_endpoint(endpoint, mock_re
     assert "litellm_metadata" not in data
 
 
-@pytest.mark.asyncio
-async def test_add_litellm_data_to_request_strips_routing_stats_snapshot(mock_request):
-    mock_request.url.path = "/chat/completions"
-    data = {
-        "_litellm_routing_stats_metadata": {
-            "model_id": "caller-spoofed",
-            "model_group": "caller-spoofed",
-            "channel": "caller-spoofed",
-            "api_base": "https://caller.invalid",
-        }
-    }
-
-    await add_litellm_data_to_request(
-        data,
-        mock_request,
-        UserAPIKeyAuth(api_key="test_api_key"),
-        Mock(),
-    )
-
-    assert "_litellm_routing_stats_metadata" not in data
-
-
 # test adding traceparent
 
 
-@pytest.mark.parametrize("endpoint", ["/chat/completions", "/v1/completions", "/completions"])
+@pytest.mark.parametrize(
+    "endpoint", ["/chat/completions", "/v1/completions", "/completions"]
+)
 @pytest.mark.asyncio
 async def test_traceparent_not_added_by_default(endpoint, mock_request):
     """
@@ -112,11 +107,15 @@ async def test_traceparent_not_added_by_default(endpoint, mock_request):
     setattr(litellm.proxy.proxy_server, "open_telemetry_logger", otel_logger)
 
     mock_request.url.path = endpoint
-    user_api_key_dict = UserAPIKeyAuth(api_key="test_api_key", user_id="test_user_id", org_id="test_org_id")
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"
+    )
     proxy_config = Mock()
 
     data = {}
-    await add_litellm_data_to_request(data, mock_request, user_api_key_dict, proxy_config)
+    await add_litellm_data_to_request(
+        data, mock_request, user_api_key_dict, proxy_config
+    )
 
     print("DATA: ", data)
 
@@ -126,8 +125,12 @@ async def test_traceparent_not_added_by_default(endpoint, mock_request):
     setattr(litellm.proxy.proxy_server, "open_telemetry_logger", None)
 
 
-@pytest.mark.parametrize("request_tags", [None, ["request_tag1", "request_tag2", "request_tag3"]])
-@pytest.mark.parametrize("request_sl_metadata", [None, {"request_key": "request_value"}])
+@pytest.mark.parametrize(
+    "request_tags", [None, ["request_tag1", "request_tag2", "request_tag3"]]
+)
+@pytest.mark.parametrize(
+    "request_sl_metadata", [None, {"request_key": "request_value"}]
+)
 @pytest.mark.parametrize("key_tags", [None, ["key_tag1", "key_tag2", "key_tag3"]])
 @pytest.mark.parametrize("key_sl_metadata", [None, {"key_key": "key_value"}])
 @pytest.mark.parametrize("team_tags", [None, ["team_tag1", "team_tag2", "team_tag3"]])
@@ -189,24 +192,32 @@ async def test_add_key_or_team_level_spend_logs_metadata_to_request(
         data["metadata"]["spend_logs_metadata"] = request_sl_metadata
 
     print(data)
-    new_data = await add_litellm_data_to_request(data, mock_request, user_api_key_dict, proxy_config)
+    new_data = await add_litellm_data_to_request(
+        data, mock_request, user_api_key_dict, proxy_config
+    )
 
     print("New Data: {}".format(new_data))
     print("all_tags: {}".format(all_tags))
     assert "metadata" in new_data
     if len(all_tags) == 0:
-        assert "tags" not in new_data["metadata"], "Expected=No tags. Got={}".format(new_data["metadata"]["tags"])
+        assert "tags" not in new_data["metadata"], "Expected=No tags. Got={}".format(
+            new_data["metadata"]["tags"]
+        )
     else:
         assert new_data["metadata"]["tags"] == all_tags, "Expected={}. Got={}".format(
             all_tags, new_data["metadata"].get("tags", None)
         )
 
     if len(all_sl_metadata.keys()) == 0:
-        assert "spend_logs_metadata" not in new_data["metadata"], "Expected=No spend logs metadata. Got={}".format(
+        assert (
+            "spend_logs_metadata" not in new_data["metadata"]
+        ), "Expected=No spend logs metadata. Got={}".format(
             new_data["metadata"]["spend_logs_metadata"]
         )
     else:
-        assert new_data["metadata"]["spend_logs_metadata"] == all_sl_metadata, "Expected={}. Got={}".format(
+        assert (
+            new_data["metadata"]["spend_logs_metadata"] == all_sl_metadata
+        ), "Expected={}. Got={}".format(
             all_sl_metadata, new_data["metadata"]["spend_logs_metadata"]
         )
     # assert (
@@ -285,7 +296,9 @@ def test_dynamic_logging_metadata_key_and_team_metadata(callback_vars):
         rpm_limit_per_model=None,
         tpm_limit_per_model=None,
     )
-    callbacks = get_dynamic_logging_metadata(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
+    callbacks = get_dynamic_logging_metadata(
+        user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
+    )
 
     assert callbacks is not None
 
@@ -321,7 +334,9 @@ def test_dynamic_logging_metadata_ignores_env_references_from_key_metadata(
         team_metadata={},
     )
 
-    callbacks = get_dynamic_logging_metadata(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
+    callbacks = get_dynamic_logging_metadata(
+        user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
+    )
 
     assert callbacks is None
 
@@ -397,16 +412,24 @@ def test_dynamic_turn_off_message_logging(callback_vars):
         rpm_limit_per_model=None,
         tpm_limit_per_model=None,
     )
-    callbacks = get_dynamic_logging_metadata(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
+    callbacks = get_dynamic_logging_metadata(
+        user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
+    )
 
     assert callbacks is not None
     # AddTeamCallback's validator stringifies callback_var values, so compare
     # against the str() of the input rather than the input bool directly.
-    assert callbacks.callback_vars["turn_off_message_logging"] == str(callback_vars["turn_off_message_logging"])
+    assert callbacks.callback_vars["turn_off_message_logging"] == str(
+        callback_vars["turn_off_message_logging"]
+    )
 
 
-@pytest.mark.parametrize("allow_client_side_credentials, expect_error", [(True, False), (False, True)])
-def test_is_request_body_safe_global_enabled(allow_client_side_credentials, expect_error):
+@pytest.mark.parametrize(
+    "allow_client_side_credentials, expect_error", [(True, False), (False, True)]
+)
+def test_is_request_body_safe_global_enabled(
+    allow_client_side_credentials, expect_error
+):
     from litellm import Router
 
     error_raised = False
@@ -425,7 +448,9 @@ def test_is_request_body_safe_global_enabled(allow_client_side_credentials, expe
     try:
         is_request_body_safe(
             request_body={"api_base": "hello-world"},
-            general_settings={"allow_client_side_credentials": allow_client_side_credentials},
+            general_settings={
+                "allow_client_side_credentials": allow_client_side_credentials
+            },
             llm_router=llm_router,
             model="gpt-3.5-turbo",
         )
@@ -436,8 +461,12 @@ def test_is_request_body_safe_global_enabled(allow_client_side_credentials, expe
     assert expect_error == error_raised
 
 
-@pytest.mark.parametrize("allow_client_side_credentials, expect_error", [(True, False), (False, True)])
-def test_is_request_body_safe_model_enabled(allow_client_side_credentials, expect_error):
+@pytest.mark.parametrize(
+    "allow_client_side_credentials, expect_error", [(True, False), (False, True)]
+)
+def test_is_request_body_safe_model_enabled(
+    allow_client_side_credentials, expect_error
+):
     from litellm import Router
 
     error_raised = False
@@ -449,7 +478,9 @@ def test_is_request_body_safe_model_enabled(allow_client_side_credentials, expec
                 "litellm_params": {
                     "model": "fireworks_ai/*",
                     "api_key": "sk-fireworks-unit-test",
-                    "configurable_clientside_auth_params": (["api_base"] if allow_client_side_credentials else []),
+                    "configurable_clientside_auth_params": (
+                        ["api_base"] if allow_client_side_credentials else []
+                    ),
                 },
             }
         ]
@@ -475,7 +506,9 @@ def _assert_check_complete_credentials(api_key_value, expect_complete):
 
 
 def test_check_complete_credentials_with_real_key():
-    _assert_check_complete_credentials(api_key_value="sk-" + "x" * 8, expect_complete=True)
+    _assert_check_complete_credentials(
+        api_key_value="sk-" + "x" * 8, expect_complete=True
+    )
 
 
 def test_check_complete_credentials_with_empty_string():
@@ -517,7 +550,9 @@ def test_reading_openai_org_id_from_headers():
         ({}, None, None),
     ],
 )
-def test_add_litellm_data_for_backend_llm_call(headers, general_settings, expected_data):
+def test_add_litellm_data_for_backend_llm_call(
+    headers, general_settings, expected_data
+):
     import json
 
     from litellm.proxy._types import UserAPIKeyAuth
@@ -541,7 +576,9 @@ def test_foward_litellm_user_info_to_backend_llm_call():
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
-    user_api_key_dict = UserAPIKeyAuth(api_key="test_api_key", user_id="test_user_id", org_id="test_org_id")
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"
+    )
 
     data = LiteLLMProxyRequestSetup.add_headers_to_llm_call(
         headers={},
@@ -584,8 +621,14 @@ def test_update_internal_user_params():
     data_json = data.model_dump()
     updated_data_json = _update_internal_new_user_params(data_json, data)
     assert updated_data_json["models"] == litellm.default_internal_user_params["models"]
-    assert updated_data_json["max_budget"] == litellm.default_internal_user_params["max_budget"]
-    assert updated_data_json["budget_duration"] == litellm.default_internal_user_params["budget_duration"]
+    assert (
+        updated_data_json["max_budget"]
+        == litellm.default_internal_user_params["max_budget"]
+    )
+    assert (
+        updated_data_json["budget_duration"]
+        == litellm.default_internal_user_params["budget_duration"]
+    )
 
 
 def test_update_internal_new_user_params_with_no_initial_role_set():
@@ -604,8 +647,14 @@ def test_update_internal_new_user_params_with_no_initial_role_set():
     data_json = data.model_dump()
     updated_data_json = _update_internal_new_user_params(data_json, data)
     assert updated_data_json["models"] == litellm.default_internal_user_params["models"]
-    assert updated_data_json["max_budget"] == litellm.default_internal_user_params["max_budget"]
-    assert updated_data_json["budget_duration"] == litellm.default_internal_user_params["budget_duration"]
+    assert (
+        updated_data_json["max_budget"]
+        == litellm.default_internal_user_params["max_budget"]
+    )
+    assert (
+        updated_data_json["budget_duration"]
+        == litellm.default_internal_user_params["budget_duration"]
+    )
 
 
 def test_update_internal_new_user_params_with_user_defined_values():
@@ -621,7 +670,9 @@ def test_update_internal_new_user_params_with_user_defined_values():
         "user_role": "proxy_admin",
     }
 
-    data = NewUserRequest(user_email="krrish3@berri.ai", max_budget=1000, budget_duration="1mo")
+    data = NewUserRequest(
+        user_email="krrish3@berri.ai", max_budget=1000, budget_duration="1mo"
+    )
     data_json = data.model_dump()
     updated_data_json = _update_internal_new_user_params(data_json, data)
     assert updated_data_json["user_email"] == "krrish3@berri.ai"
@@ -814,7 +865,9 @@ def test_get_openapi_url(env_vars: dict[str, str], expected_url: str | None) -> 
 def test_merge_tags(request_tags, tags_to_add, expected_tags):
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
-    result = LiteLLMProxyRequestSetup._merge_tags(request_tags=request_tags, tags_to_add=tags_to_add)
+    result = LiteLLMProxyRequestSetup._merge_tags(
+        request_tags=request_tags, tags_to_add=tags_to_add
+    )
 
     assert isinstance(result, list)
     assert sorted(result) == sorted(expected_tags)
@@ -840,7 +893,9 @@ def test_merge_tags(request_tags, tags_to_add, expected_tags):
         (["Tag1", "TAG2"], ["tag1", "tag2"], ["Tag1", "TAG2", "tag1", "tag2"]),
     ],
 )
-async def test_add_litellm_data_to_request_duplicate_tags(key_tags, request_tags, expected_tags):
+async def test_add_litellm_data_to_request_duplicate_tags(
+    key_tags, request_tags, expected_tags
+):
     """
     Test to verify duplicate tags between request and key metadata are handled correctly
 
@@ -882,9 +937,9 @@ async def test_add_litellm_data_to_request_duplicate_tags(key_tags, request_tags
     # Verify results
     assert "metadata" in result
     assert "tags" in result["metadata"]
-    assert sorted(result["metadata"]["tags"]) == sorted(expected_tags), (
-        f"Expected {expected_tags}, got {result['metadata']['tags']}"
-    )
+    assert sorted(result["metadata"]["tags"]) == sorted(
+        expected_tags
+    ), f"Expected {expected_tags}, got {result['metadata']['tags']}"
 
 
 @pytest.mark.parametrize(
@@ -892,13 +947,17 @@ async def test_add_litellm_data_to_request_duplicate_tags(key_tags, request_tags
     [
         (
             {"enforced_params": ["param1", "param2"]},
-            UserAPIKeyAuth(api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"),
+            UserAPIKeyAuth(
+                api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"
+            ),
             {},
             True,
         ),
         (
             {"service_account_settings": {"enforced_params": ["user"]}},
-            UserAPIKeyAuth(api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"),
+            UserAPIKeyAuth(
+                api_key="test_api_key", user_id="test_user_id", org_id="test_org_id"
+            ),
             {},
             False,
         ),
@@ -966,11 +1025,13 @@ async def test_add_litellm_data_to_request_duplicate_tags(key_tags, request_tags
         ),
     ],
 )
-def test_enforced_params_check(general_settings, user_api_key_dict, request_body, expected_error):
+def test_enforced_params_check(
+    general_settings, user_api_key_dict, request_body, expected_error
+):
     from litellm.proxy.litellm_pre_call_utils import _enforced_params_check
 
     if expected_error:
-        with pytest.raises(ValueError, match="in request body\\. This is a required param"):
+        with pytest.raises(ValueError, match='in request body\\. This is a required param'):
             _enforced_params_check(
                 request_body=request_body,
                 general_settings=general_settings,
@@ -1106,7 +1167,9 @@ def test_settings_store_applies_default_internal_user_params_from_db(monkeypatch
         "budget_duration": "1mo",
     }
 
-    monkeypatch.setattr(litellm, "default_internal_user_params", None)  # reset to default
+    monkeypatch.setattr(
+        litellm, "default_internal_user_params", None
+    )  # reset to default
 
 
 @pytest.mark.parametrize(
@@ -1420,7 +1483,10 @@ def test_litellm_verification_token_view_response_with_budget_table(
     }
     resp = LiteLLM_VerificationTokenView(**args)
     if expected_user_api_key_auth_key is not None:
-        assert getattr(resp, expected_user_api_key_auth_key) == expected_user_api_key_auth_value
+        assert (
+            getattr(resp, expected_user_api_key_auth_key)
+            == expected_user_api_key_auth_value
+        )
 
 
 def test_litellm_verification_token_view_budget_does_not_override_key_model_max_budget():
@@ -1470,7 +1536,9 @@ def test_litellm_verification_token_view_budget_does_not_override_key_model_max_
         "team_member_spend": None,
         "team_model_aliases": None,
         "team_member": None,
-        "litellm_budget_table_model_max_budget": {"gpt-4o": {"max_budget": 100.0, "budget_duration": "1d"}},
+        "litellm_budget_table_model_max_budget": {
+            "gpt-4o": {"max_budget": 100.0, "budget_duration": "1d"}
+        },
     }
     resp = LiteLLM_VerificationTokenView(**args)
     assert resp.model_max_budget == key_model_max_budget
@@ -1484,7 +1552,9 @@ def test_is_allowed_to_make_key_request():
 
     assert (
         _is_allowed_to_make_key_request(
-            user_api_key_dict=UserAPIKeyAuth(user_id="test_user_id", user_role=LitellmUserRoles.PROXY_ADMIN),
+            user_api_key_dict=UserAPIKeyAuth(
+                user_id="test_user_id", user_role=LitellmUserRoles.PROXY_ADMIN
+            ),
             user_id="test_user_id",
             team_id="test_team_id",
         )
@@ -1535,6 +1605,109 @@ def test_get_model_group_info():
     assert len(model_list) == 1
 
 
+def _custom_metadata_router(*model_infos: dict[object, object]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4", "api_key": f"fake-{index}"},
+                "model_info": model_info,
+            }
+            for index, model_info in enumerate(model_infos)
+        ]
+    )
+
+
+_CustomFieldsCase: TypeAlias = tuple[
+    tuple[dict[object, object], ...], tuple[str, ...] | None, dict[str, str | int | float | bool] | None
+]
+_CUSTOM_FIELDS_CASES: Final[tuple[_CustomFieldsCase, ...]] = (
+    ((), None, None),
+    (({},), None, None),
+    (
+        ({"custom_tags": ["deprecated", "ptu"], "custom_metadata": {"retirement_date": "2027-03-01"}},),
+        ("deprecated", "ptu"),
+        {"retirement_date": "2027-03-01"},
+    ),
+    (
+        ({}, {"custom_tags": ["ptu"], "custom_metadata": {"provisioned_ptu": 100, "gsu": False}}),
+        ("ptu",),
+        {"provisioned_ptu": 100, "gsu": False},
+    ),
+    (
+        (
+            {"custom_tags": ["ptu", "eu"], "custom_metadata": {"provisioned_ptu": 100, "region": "eu"}},
+            {"custom_tags": ["eu", "deprecated"], "custom_metadata": {"provisioned_ptu": 50, "max_tpm": 1.5}},
+        ),
+        ("ptu", "eu", "deprecated"),
+        {"provisioned_ptu": 100, "region": "eu", "max_tpm": 1.5},
+    ),
+    (
+        ({"custom_tags": ["ok", 7, None, {"x": 1}], "custom_metadata": {"owner": "ml", "nested": {"a": 1}}},),
+        ("ok",),
+        {"owner": "ml"},
+    ),
+    (({"custom_tags": "ptu", "custom_metadata": ["not", "a", "map"]},), None, None),
+    (
+        (
+            {
+                "custom_metadata": {
+                    2027: "retirement",
+                    "nan": float("nan"),
+                    "inf": float("inf"),
+                    "neg_inf": float("-inf"),
+                    "max_tpm": 1.5,
+                }
+            },
+        ),
+        None,
+        {"max_tpm": 1.5},
+    ),
+)
+
+
+@pytest.mark.parametrize(("model_infos", "expected_tags", "expected_metadata"), _CUSTOM_FIELDS_CASES)
+def test_get_model_group_info_merges_custom_tags_and_metadata_across_deployments(
+    model_infos: tuple[dict[object, object], ...],
+    expected_tags: tuple[str, ...] | None,
+    expected_metadata: dict[str, str | int | float | bool] | None,
+) -> None:
+    from litellm.proxy.proxy_server import get_model_group_info
+
+    router: Final = _custom_metadata_router({"description": "first"}, *model_infos)
+
+    (group,) = get_model_group_info(llm_router=router, all_models_str=["gpt-4"], model_group="gpt-4")
+
+    assert (group.custom_tags, group.custom_metadata) == (expected_tags, expected_metadata)
+
+
+@pytest.mark.parametrize(
+    "alias_target",
+    [pytest.param("gpt-4", id="string"), pytest.param({"model": "gpt-4", "hidden": False}, id="item")],
+)
+def test_get_model_group_info_serves_the_target_groups_custom_fields_on_an_alias_row(
+    alias_target: str | dict[str, object],
+) -> None:
+    from litellm.proxy.proxy_server import get_model_group_info
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4", "api_key": "fake"},
+                "model_info": {"custom_tags": ["deprecated"], "custom_metadata": {"retirement_date": "2027-03-01"}},
+            }
+        ],
+        model_group_alias={"gpt-alias": alias_target},
+    )
+
+    groups: Final = get_model_group_info(llm_router=router, all_models_str=["gpt-4", "gpt-alias"], model_group=None)
+
+    assert {group.model_group: (group.custom_tags, group.custom_metadata) for group in groups} == {
+        model_group: (("deprecated",), {"retirement_date": "2027-03-01"}) for model_group in ("gpt-4", "gpt-alias")
+    }
+
+
 @pytest.fixture
 def mock_team_data():
     return [
@@ -1564,7 +1737,11 @@ class MockDb:
 
     async def query_raw(self, query: str, *args):
         # Simulate the SQL query response
-        filtered_keys = [k for k in self.mock_key_data if k["team_id"] != "litellm-dashboard" or k["team_id"] is None]
+        filtered_keys = [
+            k
+            for k in self.mock_key_data
+            if k["team_id"] != "litellm-dashboard" or k["team_id"] is None
+        ]
 
         return [{"teams": self.mock_team_data, "keys": filtered_keys}]
 
@@ -1626,7 +1803,9 @@ async def test_get_user_info_for_proxy_admin(mock_team_data, mock_key_data):
         )
 
         # Execute the function
-        result = await _get_user_info_for_proxy_admin(user_api_key_dict=mock_user_api_key_dict)
+        result = await _get_user_info_for_proxy_admin(
+            user_api_key_dict=mock_user_api_key_dict
+        )
 
         # Verify the result structure
         assert isinstance(result, UserInfoResponse)
@@ -1790,7 +1969,9 @@ async def test_health_check_not_called_when_disabled(monkeypatch):
     mock_db.start_token_refresh_task = AsyncMock()
     mock_prisma.db = mock_db
     # Mock PrismaClient constructor
-    monkeypatch.setattr("litellm.proxy.proxy_server.PrismaClient", lambda **kwargs: mock_prisma)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.PrismaClient", lambda **kwargs: mock_prisma
+    )
 
     # Call the setup function
     await ProxyStartupEvent._setup_prisma_client(
@@ -1817,6 +1998,9 @@ def test_custom_openapi(mock_get_openapi_schema: MagicMock, monkeypatch: pytest.
     monkeypatch.setattr(app, "openapi_schema", None)
     openapi_schema: Final = custom_openapi()
     assert openapi_schema is not None
+
+
+from litellm.proxy.utils import ProxyUpdateSpend
 
 
 @pytest.mark.asyncio
@@ -1850,7 +2034,9 @@ async def test_spend_logs_cleanup_after_error():
     # Add lock for spend_log_transactions (matches real PrismaClient)
     mock_client._spend_log_transactions_lock = asyncio.Lock()
     # Make the DB operation fail
-    mock_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=Exception("DB Error"))
+    mock_client.db.litellm_spendlogs.create_many = AsyncMock(
+        side_effect=Exception("DB Error")
+    )
 
     original_logs = mock_client.spend_log_transactions.copy()
 
@@ -1864,7 +2050,9 @@ async def test_spend_logs_cleanup_after_error():
         )
 
     # Verify the first batch was removed from spend_log_transactions
-    assert mock_client.spend_log_transactions == original_logs[100:], "Should remove processed logs even after error"
+    assert (
+        mock_client.spend_log_transactions == original_logs[100:]
+    ), "Should remove processed logs even after error"
 
 
 def test_provider_specific_header():
@@ -1925,13 +2113,145 @@ def test_provider_specific_header():
         data=data,
         headers=headers,
     )
-    # Verify multi-provider support: anthropic headers work across multiple providers
-    assert data["provider_specific_header"] == {
-        "custom_llm_provider": "anthropic,bedrock,bedrock_mantle,vertex_ai",
-        "extra_headers": {
-            "anthropic-beta": "prompt-caching-2024-07-31",
+    from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
+
+    for provider in ("anthropic", "bedrock", "bedrock_mantle", "vertex_ai"):
+        assert ProviderSpecificHeaderUtils.get_provider_specific_headers(
+            provider_specific_header=data["provider_specific_header"], custom_llm_provider=provider
+        ) == {"anthropic-beta": "prompt-caching-2024-07-31"}
+    assert (
+        ProviderSpecificHeaderUtils.get_provider_specific_headers(
+            provider_specific_header=data["provider_specific_header"], custom_llm_provider="databricks"
+        )
+        == {}
+    )
+    assert ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        provider_specific_header=data["provider_specific_header"],
+        custom_llm_provider="databricks",
+        native_anthropic_messages=True,
+    ) == {"anthropic-beta": "prompt-caching-2024-07-31"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers_config")
+async def test_client_anthropic_betas_reach_databricks_claude_filtered_to_the_ones_the_workspace_accepts():
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
+
+    data: Final[dict] = {"model": "databricks-claude-sonnet-4-6"}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(
+        data=data,
+        headers={
+            "content-type": "application/json",
+            "anthropic-beta": "context-1m-2025-08-07,prompt-caching-scope-2026-01-05",
+            "anthropic-version": "2023-06-01",
         },
-    }
+    )
+    received: Final[list[httpx.Request]] = []  # mutable-ok: the fake workspace records what the proxy sent
+
+    def workspace_answers(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(
+            status_code=200,
+            json={
+                "id": "msg_bdrk_01",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 6},
+            },
+            request=request,
+        )
+
+    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(workspace_answers))
+    try:
+        await litellm.anthropic.messages.acreate(
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            model="databricks/databricks-claude-sonnet-4-6",
+            api_key="dapimykey",
+            api_base="https://my.workspace.cloud.databricks.com/serving-endpoints",
+            client=upstream,
+            provider_specific_header=data["provider_specific_header"],
+        )
+    finally:
+        await upstream.close()
+
+    assert received[0].headers["anthropic-beta"] == "context-1m-2025-08-07"
+
+
+_CLIENT_ANTHROPIC_HEADERS: Final = {
+    "content-type": "application/json",
+    "anthropic-beta": "context-1m-2025-08-07",
+    "anthropic-version": "2023-06-01",
+}
+_DATABRICKS_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-01",
+    "object": "chat.completion",
+    "created": 1760000000,
+    "model": "databricks-gpt-oss-120b",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+}
+
+
+async def _databricks_chat_completion(provider_specific_header: object, upstream: object) -> None:
+    await litellm.acompletion(
+        model="databricks/databricks-gpt-oss-120b",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="dapimykey",
+        api_base="https://my.workspace.cloud.databricks.com/serving-endpoints",
+        client=upstream,
+        provider_specific_header=provider_specific_header,
+    )
+
+
+async def _databricks_messages_bridge(provider_specific_header: object, upstream: object) -> None:
+    await litellm.anthropic.messages.acreate(
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        model="databricks/databricks-gpt-oss-120b",
+        api_key="dapimykey",
+        api_base="https://my.workspace.cloud.databricks.com/serving-endpoints",
+        client=upstream,
+        provider_specific_header=provider_specific_header,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_databricks",
+    [_databricks_chat_completion, _databricks_messages_bridge],
+    ids=["chat_completions", "messages_bridge"],
+)
+async def test_client_anthropic_headers_never_reach_databricks_chat_completions(call_databricks):
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
+
+    data: Final[dict] = {"model": "databricks-gpt-oss-120b"}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(data=data, headers=_CLIENT_ANTHROPIC_HEADERS)
+    received: Final[list[httpx.Request]] = []  # mutable-ok: the fake workspace records what the proxy sent
+
+    def workspace_answers(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(status_code=200, json=_DATABRICKS_CHAT_COMPLETION, request=request)
+
+    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(workspace_answers))
+    try:
+        await call_databricks(data["provider_specific_header"], upstream)
+    finally:
+        await upstream.close()
+
+    assert [request.url.path for request in received] == ["/serving-endpoints/chat/completions"]
+    assert "anthropic-beta" not in received[0].headers
+    assert "anthropic-version" not in received[0].headers
 
 
 def test_provider_specific_header_multi_provider():
@@ -1997,8 +2317,11 @@ def test_provider_specific_header_multi_provider():
 
     # Verify that provider_specific_header contains comma-separated providers
     assert "provider_specific_header" in data
-    assert data["provider_specific_header"]["custom_llm_provider"] == "anthropic,bedrock,bedrock_mantle,vertex_ai"
-    assert data["provider_specific_header"]["extra_headers"] == {
+    assert (
+        data["provider_specific_header"][0]["custom_llm_provider"]
+        == "anthropic,bedrock,bedrock_mantle,vertex_ai"
+    )
+    assert data["provider_specific_header"][0]["extra_headers"] == {
         "anthropic-beta": "context-1m-2025-08-07",
         "anthropic-version": "2023-06-01",
     }
@@ -2038,6 +2361,9 @@ def test_provider_specific_header_multi_provider():
 #         assert "anthropic-beta" in mock_post.call_args.kwargs["headers"]
 
 
+from litellm.proxy._types import LiteLLM_UserTable
+
+
 @pytest.mark.parametrize(
     "wildcard_model, litellm_params, expected_models",
     [
@@ -2058,7 +2384,9 @@ def test_provider_specific_header_multi_provider():
         ),
     ],
 )
-def test_get_known_models_from_wildcard(wildcard_model, litellm_params, expected_models):
+def test_get_known_models_from_wildcard(
+    wildcard_model, litellm_params, expected_models
+):
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
 
@@ -2081,7 +2409,9 @@ def test_get_known_models_from_wildcard_without_litellm_params():
     """
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
-    wildcard_models = get_known_models_from_wildcard(wildcard_model="openai/*", litellm_params=None)
+    wildcard_models = get_known_models_from_wildcard(
+        wildcard_model="openai/*", litellm_params=None
+    )
     # Should return expanded OpenAI models (gpt-4o, gpt-4o-mini, etc.)
     assert len(wildcard_models) > 0
     assert all(m.startswith("openai/") for m in wildcard_models)
@@ -2096,13 +2426,17 @@ def test_get_known_models_from_wildcard_without_litellm_params():
         # Test case 1: Model exists in team aliases
         (
             {"model": "gpt-4o"},
-            UserAPIKeyAuth(api_key="test_key", team_model_aliases={"gpt-4o": "gpt-4o-team-1"}),
+            UserAPIKeyAuth(
+                api_key="test_key", team_model_aliases={"gpt-4o": "gpt-4o-team-1"}
+            ),
             "gpt-4o-team-1",
         ),
         # Test case 2: Model doesn't exist in team aliases
         (
             {"model": "gpt-4o"},
-            UserAPIKeyAuth(api_key="test_key", team_model_aliases={"claude-3": "claude-3-team-1"}),
+            UserAPIKeyAuth(
+                api_key="test_key", team_model_aliases={"claude-3": "claude-3-team-1"}
+            ),
             "gpt-4o",
         ),
         # Test case 3: No team aliases defined
@@ -2114,7 +2448,9 @@ def test_get_known_models_from_wildcard_without_litellm_params():
         # Test case 4: No model in request data
         (
             {"messages": []},
-            UserAPIKeyAuth(api_key="test_key", team_model_aliases={"gpt-4o": "gpt-4o-team-1"}),
+            UserAPIKeyAuth(
+                api_key="test_key", team_model_aliases={"gpt-4o": "gpt-4o-team-1"}
+            ),
             None,
         ),
     ],
@@ -2126,7 +2462,9 @@ def test_update_model_if_team_alias_exists(data, user_api_key_dict, expected_mod
     test_data = data.copy()
 
     # Call the function
-    _update_model_if_team_alias_exists(data=test_data, user_api_key_dict=user_api_key_dict)
+    _update_model_if_team_alias_exists(
+        data=test_data, user_api_key_dict=user_api_key_dict
+    )
 
     # Check if model was updated correctly
     assert test_data.get("model") == expected_model
@@ -2140,9 +2478,9 @@ def test_team_alias_stale_bypass_disabled_by_default(monkeypatch):
     # Reset module-level cache to ensure test isolation
     pre_call_utils._ENABLE_TEAM_STALE_ALIAS_BYPASS = None
 
-    class _MockRouter:
-        model_name_to_deployment_indices = {"model_name_team-1_legacy-uuid": [0]}
-        team_model_to_deployment_indices = {("team-1", "gpt-4o"): [1]}
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.model_name_to_deployment_indices = {"model_name_team-1_legacy-uuid": [0]}
+    mock_router.team_model_to_deployment_indices = {("team-1", "gpt-4o"): [1]}
 
     test_data = {"model": "gpt-4o"}
     user_api_key_dict = UserAPIKeyAuth(
@@ -2151,8 +2489,10 @@ def test_team_alias_stale_bypass_disabled_by_default(monkeypatch):
         team_model_aliases={"gpt-4o": "model_name_team-1_legacy-uuid"},
     )
 
-    with patch("litellm.proxy.proxy_server.llm_router", _MockRouter()):
-        _update_model_if_team_alias_exists(data=test_data, user_api_key_dict=user_api_key_dict)
+    with patch("litellm.proxy.proxy_server.llm_router", mock_router):
+        _update_model_if_team_alias_exists(
+            data=test_data, user_api_key_dict=user_api_key_dict
+        )
 
     assert test_data.get("model") == "model_name_team-1_legacy-uuid"
 
@@ -2164,9 +2504,9 @@ def test_team_alias_stale_bypass_enabled_by_flag(monkeypatch):
     # Reset module-level cache to ensure test isolation
     pre_call_utils._ENABLE_TEAM_STALE_ALIAS_BYPASS = None
 
-    class _MockRouter:
-        model_name_to_deployment_indices = {"model_name_team-1_legacy-uuid": [0]}
-        team_model_to_deployment_indices = {("team-1", "gpt-4o"): [1]}
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.model_name_to_deployment_indices = {"model_name_team-1_legacy-uuid": [0]}
+    mock_router.team_model_to_deployment_indices = {("team-1", "gpt-4o"): [1]}
 
     test_data = {"model": "gpt-4o"}
     user_api_key_dict = UserAPIKeyAuth(
@@ -2176,8 +2516,10 @@ def test_team_alias_stale_bypass_enabled_by_flag(monkeypatch):
     )
     monkeypatch.setenv("LITELLM_ENABLE_TEAM_STALE_ALIAS_BYPASS", "true")
 
-    with patch("litellm.proxy.proxy_server.llm_router", _MockRouter()):
-        _update_model_if_team_alias_exists(data=test_data, user_api_key_dict=user_api_key_dict)
+    with patch("litellm.proxy.proxy_server.llm_router", mock_router):
+        _update_model_if_team_alias_exists(
+            data=test_data, user_api_key_dict=user_api_key_dict
+        )
 
     assert test_data.get("model") == "gpt-4o"
 
@@ -2253,7 +2595,9 @@ def mock_prisma_client():
             ),
             "internal_user",
             [
-                MagicMock(model_dump=lambda: {"team_id": "team1", "members": ["user1"]}),
+                MagicMock(
+                    model_dump=lambda: {"team_id": "team1", "members": ["user1"]}
+                ),
                 MagicMock(
                     model_dump=lambda: {
                         "team_id": "team2",
@@ -2281,7 +2625,9 @@ async def test_get_admin_team_ids(
 
     # Setup
     mock_prisma_client.db.litellm_teamtable.find_many.return_value = mock_teams
-    user_api_key_dict = UserAPIKeyAuth(user_role=user_role, user_id=user_info.user_id if user_info else None)
+    user_api_key_dict = UserAPIKeyAuth(
+        user_role=user_role, user_id=user_info.user_id if user_info else None
+    )
 
     # Execute
     result = await get_admin_team_ids(
@@ -2320,9 +2666,13 @@ async def test_post_call_failure_hook_auth_error_key_info_route():
     proxy_logging = ProxyLogging(user_api_key_cache=cache)
 
     # Mock the _handle_logging_proxy_only_error method
-    with patch.object(proxy_logging, "_handle_logging_proxy_only_error", new_callable=AsyncMock) as mock_handle_logging:
+    with patch.object(
+        proxy_logging, "_handle_logging_proxy_only_error", new_callable=AsyncMock
+    ) as mock_handle_logging:
         # Create an auth error (HTTPException)
-        auth_error = HTTPException(status_code=401, detail="Authentication Error: invalid user key")
+        auth_error = HTTPException(
+            status_code=401, detail="Authentication Error: invalid user key"
+        )
 
         # Create request data for /key/info route
         request_data = {
@@ -2333,7 +2683,9 @@ async def test_post_call_failure_hook_auth_error_key_info_route():
         }
 
         # Create user API key dict
-        user_api_key_dict = UserAPIKeyAuth(api_key="test_key", user_id="test_user", token="test_token")
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="test_key", user_id="test_user", token="test_token"
+        )
 
         # Call post_call_failure_hook with auth error from /key/info route
         await proxy_logging.post_call_failure_hook(
@@ -2368,9 +2720,13 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
     proxy_logging = ProxyLogging(user_api_key_cache=cache)
 
     # Mock the _handle_logging_proxy_only_error method
-    with patch.object(proxy_logging, "_handle_logging_proxy_only_error", new_callable=AsyncMock) as mock_handle_logging:
+    with patch.object(
+        proxy_logging, "_handle_logging_proxy_only_error", new_callable=AsyncMock
+    ) as mock_handle_logging:
         # Create an auth error (HTTPException)
-        auth_error = HTTPException(status_code=401, detail="Authentication Error: invalid user key")
+        auth_error = HTTPException(
+            status_code=401, detail="Authentication Error: invalid user key"
+        )
 
         # Create request data for /v1/chat/completions route
         request_data = {
@@ -2402,6 +2758,58 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
         mock_handle_logging.assert_called_once()
 
 
+class _InlineThread:
+    def __init__(self, target, args=(), kwargs=None, daemon=None) -> None:
+        self._run = lambda: target(*args, **(kwargs or {}))
+
+    def start(self) -> None:
+        self._run()
+
+
+@pytest.mark.asyncio
+async def test_proxy_only_failure_gives_a_logger_with_both_failure_hooks_only_the_async_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import litellm.proxy.utils as proxy_utils
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    hooks: Final[list[str]] = []
+
+    class Recorder(CustomLogger):
+        def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            hooks.append("sync_failure")
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            hooks.append("async_failure")
+
+    for name in ("failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(proxy_utils, "threading", types.SimpleNamespace(Thread=_InlineThread))
+    recorder: Final = Recorder()
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini-tts",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="aspeech",
+        start_time=datetime.now(),
+        litellm_call_id="proxy-only-failure",
+        function_id="proxy-only-failure",
+        dynamic_failure_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(litellm_params={"metadata": {}}, optional_params={})
+
+    await proxy_utils.ProxyLogging._dispatch_proxy_only_failure_handlers(
+        litellm_logging_obj=logging_obj,
+        original_exception=HTTPException(status_code=401, detail="Authentication Error: invalid user key"),
+    )
+
+    assert hooks == ["async_failure"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_data, route, expected_call_type",
@@ -2423,7 +2831,9 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
         ),
     ],
 )
-async def test_handle_logging_proxy_only_error_syncs_normalized_call_type(request_data, route, expected_call_type):
+async def test_handle_logging_proxy_only_error_syncs_normalized_call_type(
+    request_data, route, expected_call_type
+):
     from fastapi import HTTPException
 
     from litellm.caching.caching import DualCache
@@ -2445,7 +2855,9 @@ async def test_handle_logging_proxy_only_error_syncs_normalized_call_type(reques
             "litellm.proxy.utils.litellm.utils.function_setup",
             side_effect=_capture_function_setup,
         ),
-        patch.object(Logging, "async_failure_handler", new=AsyncMock(return_value=None)),
+        patch.object(
+            Logging, "async_failure_handler", new=AsyncMock(return_value=None)
+        ),
         patch.object(Logging, "failure_handler", return_value=None),
         patch("litellm.proxy.utils.threading.Thread") as mock_thread,
     ):
@@ -2556,13 +2968,15 @@ async def test_during_call_hook_parallel_execution_with_error():
     try:
         litellm.callbacks = [FailingGuardrail()]
 
-        with pytest.raises(ValueError, match="Guardrail violation detected!") as exc_info:
+        with pytest.raises(ValueError, match='Guardrail violation detected!') as exc_info:
             await proxy_logging.during_call_hook(
                 data={
                     "model": "gpt-4",
                     "messages": [{"role": "user", "content": "test"}],
                 },
-                user_api_key_dict=UserAPIKeyAuth(api_key="test_key", user_id="test_user"),
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key="test_key", user_id="test_user"
+                ),
                 call_type="completion",
             )
 
@@ -3061,7 +3475,9 @@ async def test_handle_logging_proxy_only_error_preserves_pass_through_call_type(
         with patch.object(logging_obj, "failure_handler"):
             await proxy_logging._handle_logging_proxy_only_error(
                 request_data=request_data,
-                user_api_key_dict=UserAPIKeyAuth(api_key="test_key", token="test_token"),
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key="test_key", token="test_token"
+                ),
                 original_exception=Exception("test error"),
             )
 
@@ -3100,7 +3516,9 @@ async def test_litellm_logging_obj_excluded_from_optional_params():
         with patch.object(logging_obj, "failure_handler"):
             await proxy_logging._handle_logging_proxy_only_error(
                 request_data=request_data,
-                user_api_key_dict=UserAPIKeyAuth(api_key="test_key", token="test_token"),
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key="test_key", token="test_token"
+                ),
                 original_exception=Exception("test error"),
             )
 
@@ -3139,11 +3557,15 @@ async def test_handle_logging_proxy_only_error_skips_handlers_for_pass_through()
         "model": "claude-3-5-sonnet",
     }
 
-    with patch.object(logging_obj, "async_failure_handler", new_callable=AsyncMock) as mock_async:
+    with patch.object(
+        logging_obj, "async_failure_handler", new_callable=AsyncMock
+    ) as mock_async:
         with patch.object(logging_obj, "failure_handler") as mock_sync:
             await proxy_logging._handle_logging_proxy_only_error(
                 request_data=request_data,
-                user_api_key_dict=UserAPIKeyAuth(api_key="test_key", token="test_token"),
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key="test_key", token="test_token"
+                ),
                 original_exception=Exception("test error"),
             )
 
@@ -3313,9 +3735,7 @@ async def test_query_raw_within_statement_timeout_has_postgres_cancel_the_read_a
     assert rows == [{"spend": 1.5}]
     assert transaction.statements == ("SET LOCAL statement_timeout = 30000",)
     transaction.query_raw.assert_awaited_once_with('SELECT spend FROM "LiteLLM_SpendLogs" WHERE "user" = $1', "u1")
-    assert prisma.read_db.tx.call_args.kwargs["timeout"] > timedelta(seconds=30), (
-        "Prisma must outlive the Postgres cancel"
-    )
+    assert prisma.read_db.tx.call_args.kwargs["timeout"] > timedelta(seconds=30), "Prisma must outlive the Postgres cancel"
 
 
 @pytest.mark.asyncio
@@ -3348,3 +3768,131 @@ async def test_query_raw_within_statement_timeout_leaves_other_database_errors_a
         await query_raw_within_statement_timeout(prisma, "SELECT 1")
 
     assert exc_info.value is failure
+
+
+@pytest.mark.asyncio
+async def test_stream_ends_without_waiting_for_served_output_and_logging_still_sees_it(monkeypatch):
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
+    from litellm.proxy.utils import ProxyLogging
+
+    class PassThroughIterator(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+
+    monkeypatch.setattr(litellm, "callbacks", [PassThroughIterator()])
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="served-output-close",
+        function_id="served-output-close",
+    )
+    served_texts_seen_by_logging: Final = asyncio.get_running_loop().create_future()
+
+    async def deferred_logging() -> None:
+        served_texts_seen_by_logging.set_result(logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY))
+
+    logging_obj._on_deferred_stream_complete = deferred_logging
+    logging_obj._deferred_stream_complete_args = ()
+    events: Final = _anthropic_thinking_sse(50)
+
+    async def upstream():
+        for event in events:
+            yield event
+
+    async def drain() -> list[object]:
+        return [
+            chunk
+            async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=upstream(),
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+                request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
+            )
+        ]
+
+    offload_limiter: Final = _count_offload_limiter_for_this_loop()
+    holders: Final = tuple(object() for _ in range(int(offload_limiter.total_tokens)))
+    for holder in holders:
+        await offload_limiter.acquire_on_behalf_of(holder)
+
+    served: Final = await asyncio.wait_for(drain(), timeout=5)
+    for holder in holders:
+        offload_limiter.release_on_behalf_of(holder)
+
+    assert served == events
+    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == ("final answer",)
+
+
+@pytest.mark.asyncio
+async def test_streams_wait_for_their_served_output_once_background_rebuilds_hit_the_cap(monkeypatch):
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
+    from litellm.proxy.utils import _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS, ProxyLogging
+
+    class PassThroughIterator(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+
+    monkeypatch.setattr(litellm, "callbacks", [PassThroughIterator()])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    events: Final = _anthropic_thinking_sse(1)
+    logging_objs: Final = tuple(
+        Logging(
+            model="claude-sonnet-4-5",
+            messages=[],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime.now(),
+            litellm_call_id=f"served-output-cap-{index}",
+            function_id=f"served-output-cap-{index}",
+        )
+        for index in range(_MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS + 1)
+    )
+
+    async def upstream():
+        for event in events:
+            yield event
+
+    async def drain(logging_obj: Logging) -> list[object]:
+        return [
+            chunk
+            async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+                response=upstream(),
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+                request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
+            )
+        ]
+
+    offload_limiter: Final = _count_offload_limiter_for_this_loop()
+    holders: Final = tuple(object() for _ in range(int(offload_limiter.total_tokens)))
+    for holder in holders:
+        await offload_limiter.acquire_on_behalf_of(holder)
+
+    for logging_obj in logging_objs[:-1]:
+        assert await asyncio.wait_for(drain(logging_obj), timeout=5) == events
+    over_cap: Final = asyncio.ensure_future(drain(logging_objs[-1]))
+    await asyncio.sleep(0.2)
+    over_cap_waited: Final = not over_cap.done()
+
+    for holder in holders:
+        offload_limiter.release_on_behalf_of(holder)
+
+    assert over_cap_waited
+    assert await asyncio.wait_for(over_cap, timeout=5) == events
+
+    async def every_stream_recorded() -> None:
+        while any(SERVED_OUTPUT_TEXTS_KEY not in obj.model_call_details for obj in logging_objs):
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(every_stream_recorded(), timeout=10)

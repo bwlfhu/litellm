@@ -7,7 +7,8 @@ cached, cache-creation, output, reasoning) is billed at that one tier's rate.
 See https://help.aliyun.com/zh/model-studio/billing-for-model-studio
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
@@ -17,6 +18,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     apply_off_peak_pricing,
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
+    resolve_explicit_cache_read_cost_rate,
 )
 from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import get_model_info
@@ -53,43 +55,28 @@ def _extract_token_breakdown(usage: Usage) -> TokenBreakdown:
     )
 
 
-def _flat_rate(model_info: ModelInfo, cost_key: str, fallback_cost_key: str) -> float:
-    value: Final = model_info.get(cost_key)
+def _flat_rate(value: float | None, fallback_value: float | None) -> float:
     if value is None:
-        return float(model_info.get(fallback_cost_key) or 0.0)
+        return float(fallback_value or 0.0)
     return float(value)
-
-
-def _with_thinking_rates(model_info: ModelInfo, breakdown: TokenBreakdown) -> ModelInfo:
-    if breakdown.reasoning_tokens == 0:
-        return model_info
-    input_rate: Final = model_info.get("input_cost_per_token_thinking")
-    cache_rate: Final = model_info.get("cache_read_input_token_cost_thinking")
-    output_rate: Final = model_info.get("output_cost_per_token_thinking")
-    if input_rate is None and cache_rate is None and output_rate is None:
-        return model_info
-    rates: Final = model_info.copy()
-    if input_rate is not None:
-        rates["input_cost_per_token"] = input_rate
-    if cache_rate is not None:
-        rates["cache_read_input_token_cost"] = cache_rate
-    if output_rate is not None:
-        rates["output_cost_per_token"] = output_rate
-    return rates
 
 
 def _flat_rates(model_info: ModelInfo) -> TokenRates:
     reasoning_rate: Final = model_info.get("output_cost_per_reasoning_token")
     return TokenRates(
         input_rate=float(model_info.get("input_cost_per_token") or 0.0),
-        cache_read_rate=_flat_rate(model_info, "cache_read_input_token_cost", "input_cost_per_token"),
-        cache_creation_rate=_flat_rate(model_info, "cache_creation_input_token_cost", "input_cost_per_token"),
+        cache_read_rate=_flat_rate(
+            model_info.get("cache_read_input_token_cost"), model_info.get("input_cost_per_token")
+        ),
+        cache_creation_rate=_flat_rate(
+            model_info.get("cache_creation_input_token_cost"), model_info.get("input_cost_per_token")
+        ),
         output_rate=float(model_info.get("output_cost_per_token") or 0.0),
         reasoning_rate=None if reasoning_rate is None else float(reasoning_rate),
     )
 
 
-def _tier_rates(model_info: ModelInfo, tier: dict) -> TokenRates:
+def _tier_rates(model_info: ModelInfo, tier: Mapping[str, object]) -> TokenRates:
     # A tier that declares output rates keeps the request on them, all-or-nothing. A tier table
     # spelling out only input rates would serve every completion for free, so there the model's
     # own output rates stand in
@@ -144,9 +131,8 @@ def cost_per_token(
     Returns:
         Tuple[float, float] - (prompt_cost_in_usd, completion_cost_in_usd)
     """
-    base_model_info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    model_info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     breakdown: Final = _extract_token_breakdown(usage)
-    model_info: Final = _with_thinking_rates(model_info=base_model_info, breakdown=breakdown)
     raw_tiers: Final = model_info.get("tiered_pricing")
     tiered_pricing: Final = raw_tiers if isinstance(raw_tiers, list) else None
     tier: Final = (
@@ -156,5 +142,13 @@ def cost_per_token(
     )
     standard_rates: Final = _flat_rates(model_info) if tier is None else _tier_rates(model_info, tier)
     rates: Final = apply_off_peak_pricing(model_info, current_time, standard_rates)
+    explicit_cache_read_rate: Final = resolve_explicit_cache_read_cost_rate(
+        model_info=model_info,
+        usage=usage,
+        current_time=current_time,
+    )
+    billed_rates: Final = (
+        rates if explicit_cache_read_rate is None else replace(rates, cache_read_rate=explicit_cache_read_rate)
+    )
 
-    return _bill(breakdown, rates)
+    return _bill(breakdown, billed_rates)

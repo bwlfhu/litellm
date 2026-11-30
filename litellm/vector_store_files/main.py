@@ -23,7 +23,7 @@ from litellm.types.vector_store_files import (
     VectorStoreFileObject,
     VectorStoreFileUpdateRequest,
 )
-from litellm.utils import ProviderConfigManager, client
+from litellm.utils import ProviderConfigManager, client, load_credentials_from_list
 from litellm.vector_store_files.utils import VectorStoreFileRequestUtils
 
 base_llm_http_handler = BaseLLMHTTPHandler()
@@ -49,6 +49,7 @@ def _prepare_registry_credentials(
             kwargs.update(registry_credentials)
     except Exception:
         pass
+    load_credentials_from_list(kwargs)
 
 
 @client
@@ -127,7 +128,7 @@ def create(
 
         _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
 
-        litellm_params: Final = GenericLiteLLMParams.model_validate(dict(vector_store_id=vector_store_id, **kwargs))
+        litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
         provider_config: Final = ProviderConfigManager.get_provider_vector_store_files_config(
             provider=LlmProviders(custom_llm_provider)
@@ -256,7 +257,7 @@ def list(
 
         _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
 
-        litellm_params: Final = GenericLiteLLMParams.model_validate(dict(vector_store_id=vector_store_id, **kwargs))
+        litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
         provider_config: Final = ProviderConfigManager.get_provider_vector_store_files_config(
             provider=LlmProviders(custom_llm_provider)
@@ -366,7 +367,7 @@ def retrieve(
 
         _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
 
-        litellm_params: Final = GenericLiteLLMParams.model_validate(dict(vector_store_id=vector_store_id, **kwargs))
+        litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
         provider_config: Final = ProviderConfigManager.get_provider_vector_store_files_config(
             provider=LlmProviders(custom_llm_provider)
@@ -474,7 +475,7 @@ def retrieve_content(
 
         _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
 
-        litellm_params: Final = GenericLiteLLMParams.model_validate(dict(vector_store_id=vector_store_id, **kwargs))
+        litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
         provider_config: Final = ProviderConfigManager.get_provider_vector_store_files_config(
             provider=LlmProviders(custom_llm_provider)
@@ -588,7 +589,7 @@ def update(
 
         _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
 
-        litellm_params: Final = GenericLiteLLMParams.model_validate(dict(vector_store_id=vector_store_id, **kwargs))
+        litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
         provider_config: Final = ProviderConfigManager.get_provider_vector_store_files_config(
             provider=LlmProviders(custom_llm_provider)
@@ -703,7 +704,7 @@ def delete(
 
         _prepare_registry_credentials(vector_store_id=vector_store_id, kwargs=kwargs)
 
-        litellm_params: Final = GenericLiteLLMParams.model_validate(dict(vector_store_id=vector_store_id, **kwargs))
+        litellm_params: Final = GenericLiteLLMParams(vector_store_id=vector_store_id, **kwargs)
 
         provider_config: Final = ProviderConfigManager.get_provider_vector_store_files_config(
             provider=LlmProviders(custom_llm_provider)

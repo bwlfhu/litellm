@@ -16,13 +16,14 @@ logic.
 """
 
 import json
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     ChatCompletionToolParam,
@@ -30,9 +31,10 @@ from litellm.types.llms.openai import (
 )
 
 _MAX_ARGUMENTS_LEN: Final = 1_000_000
+_DECODED_JSON: Final = TypeAdapter(object)
 
 TOOL_CALL_ITEM_ID_PREFIX_BY_TYPE: Final = MappingProxyType(
-    {"function_call": "fc", "custom_tool_call": "ctc", "tool_search_call": "tsc"}
+    {"function_call": "fc", "custom_tool_call": "ctc", "tool_search_call": "tsc", "tool_search_output": "tso"}
 )
 
 
@@ -77,7 +79,7 @@ def extract_custom_tool_names(tools: Sequence[object] | None) -> set[str]:
     return {name for tool in (*top_level, *nested) if (name := _custom_tool_name_of(tool)) is not None}
 
 
-def is_custom_tool_call(tool_name: str, custom_tool_names: Set[str]) -> bool:
+def is_custom_tool_call(tool_name: str, custom_tool_names: set[str]) -> bool:
     """Check if a tool call name corresponds to a custom tool."""
     return tool_name in custom_tool_names
 
@@ -111,8 +113,8 @@ def unwrap_custom_tool_arguments(arguments: str) -> str:
     if len(arguments) > _MAX_ARGUMENTS_LEN:
         return arguments
     try:
-        parsed: Final = json.loads(arguments)
-        if isinstance(parsed, dict) and "content" in parsed:
+        parsed: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(arguments)))
+        if parsed is not None and "content" in parsed:
             return str(parsed["content"])
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
@@ -124,8 +126,8 @@ def build_tool_call_item_kwargs(
     name: str,
     arguments_or_input: str,
     status: str,
-    custom_tool_names: Set[str],
-) -> dict[str, object]:  # mutable-ok: stream assembly enriches this local payload before serialization
+    custom_tool_names: set[str],
+) -> dict[str, str]:
     """Build kwargs for an output item dict that is either a ``function_call``
     or a ``custom_tool_call`` depending on whether *name* is in
     *custom_tool_names*.
@@ -138,7 +140,7 @@ def build_tool_call_item_kwargs(
     """
     custom: Final = is_custom_tool_call(name, custom_tool_names)
     item_type: Final = "custom_tool_call" if custom else "function_call"
-    kwargs: Final[dict[str, object]] = {  # mutable-ok: populate the function or custom input variant before returning
+    kwargs: Final[dict[str, str]] = {
         "type": item_type,
         "id": openai_shaped_tool_call_item_id(item_type, call_id),
         "call_id": call_id,
@@ -236,8 +238,7 @@ def without_malformed_tool_flags(tool: Mapping[str, object]) -> Mapping[str, obj
         members: Final = _NAMESPACE_MEMBERS_ADAPTER.validate_python(tool.get("tools"))
     except ValidationError:
         return kept
-    valid_members: Final = tuple(member for member in members if isinstance(member, Mapping))
-    return {**kept, "tools": [_member_with_well_formed_flags(member) for member in valid_members]}
+    return {**kept, "tools": [_member_with_well_formed_flags(member) for member in members]}
 
 
 def function_chat_tool(

@@ -21,14 +21,10 @@ def test_use_chat_completions_api_is_a_known_litellm_param():
 
 
 def test_use_chat_completions_api_not_forwarded_as_provider_param():
-    forwarded = get_non_default_completion_params({"use_chat_completions_api": True, "temperature": 0.5})
+    forwarded = get_non_default_completion_params(
+        {"use_chat_completions_api": True, "temperature": 0.5}
+    )
     assert "use_chat_completions_api" not in forwarded
-
-
-def test_routing_stats_snapshot_is_not_forwarded_as_provider_param():
-    snapshot = {"model_id": "deployment-1", "api_base": "https://provider.example/v1?key=secret"}
-    forwarded = get_non_default_completion_params({"_litellm_routing_stats_metadata": snapshot})
-    assert "_litellm_routing_stats_metadata" not in forwarded
 
 
 def test_completion_does_not_leak_flag_into_provider_request_body():

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from prisma import errors as prisma_errors
-from prisma.engine.errors import BinaryNotFoundError, EngineConnectionError, EngineRequestError
+from prisma.engine.errors import BinaryNotFoundError, EngineConnectionError, EngineRequestError, NotConnectedError
 from prisma.errors import (
     ClientNotConnectedError,
     DataError,
@@ -968,6 +968,36 @@ def test_is_statement_timeout_error(error: Exception, expected: bool) -> None:
     assert PrismaDBExceptionHandler.is_statement_timeout_error(error) is expected
 
 
+@pytest.mark.parametrize(
+    ("body", "retryable"),
+    [
+        ('{"error_code":"P1017","message":"Server has closed the connection."}', True),
+        ('{"error_code":"P1000","message":"Authentication failed."}', False),
+        ('{"error_code":"P2021","message":"Table does not exist."}', False),
+        ('{"error_code":"P9999","message":"Unknown engine failure."}', False),
+        ("invalid engine response", False),
+    ],
+)
+def test_engine_connection_closure_is_recoverable_without_allowing_unverified_auth(
+    body: str,
+    retryable: bool,
+) -> None:
+    from prisma.http import Response
+
+    error: Final = EngineRequestError(Response(httpx.Response(500)), body)
+    assert PrismaDBExceptionHandler.is_database_transport_error(error) is retryable
+    assert PrismaDBExceptionHandler.is_permanent_database_fault(error) is not retryable
+    assert PrismaDBExceptionHandler.is_database_connection_error(error) is False
+
+
+def test_connection_closure_code_survives_prisma_data_error_wrapping() -> None:
+    error: Final = DataError(
+        data={"user_facing_error": {"error_code": "P1017", "message": "Server has closed the connection."}}
+    )
+    assert PrismaDBExceptionHandler.is_database_transport_error(error) is True
+    assert PrismaDBExceptionHandler.is_permanent_database_fault(error) is False
+
+
 def _connector_error(message: str) -> DataError:
     return DataError(
         data={"user_facing_error": {"message": f"Error in connector: Error querying the database: FATAL: {message}"}}
@@ -1070,7 +1100,11 @@ def test_postgres_lifecycle_errors_mean_the_database_is_unavailable(error: Excep
             ),
             True,
         ),
+        (ClientNotConnectedError(), True),
+        (NotConnectedError("Not connected to the query engine"), True),
+        (httpx.ConnectError("connection refused"), True),
         (httpx.ReadTimeout("read timed out"), False),
+        (httpx.ReadError("connection reset"), False),
         (_localized_error("57014"), False),
     ],
 )

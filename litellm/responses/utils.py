@@ -1,21 +1,39 @@
 import base64
-import json
+import os
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import reduce
-from typing import Any, Final, Optional, TypeGuard, Union, cast, get_type_hints, overload
+from types import MappingProxyType
+from typing import Any, Final, NoReturn, Optional, TypeVar, Union, cast, get_type_hints, overload
 
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import (  # narrows untyped wire payloads without a runtime conversion
-    TypeIs,  # noqa: TID251  # preserve caller-owned dict identity while normalizing IDs
-)
+from typing_extensions import TypedDict as ExtraItemsTypedDict
+from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire payloads without a runtime conversion
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_object_list,
+    as_str_mapping,
+    attribute_or_none,
+    decoded_json_object,
+    iter_items,
+)
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value, is_nested_path
-from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
+from litellm.llms.base_llm.responses.transformation import (
+    ANY_REASONING_FIELD_VALUES,
+    REASONING_SUMMARY_VALUES,
+    BaseResponsesAPIConfig,
+    ReasoningFieldValues,
+    ReasoningSummaryLevel,
+)
+from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import (
     AllMessageValues,
+    InputTokensDetails,
     OutputTokensDetails,
     ResponseAPIUsage,
     ResponseInputParam,
@@ -26,12 +44,37 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import DecodedResponseId
 from litellm.types.utils import (
+    CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
+    ModelInfo,
     PromptTokensDetailsWrapper,
+    ProviderSpecificHeader,
     SpecialEnums,
     Usage,
     text_tokens_without_nested_reasoning,
 )
+
+_PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
+    TypeAdapter[ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None]
+] = TypeAdapter(ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None)
+_REASONING_FIELDS_ONLY_ITS_ORIGIN_RESOLVES: Final = frozenset({"encrypted_content", "id", "status"})
+_ENCRYPTED_OUTPUT_ITEM_TYPES: Final = frozenset({"reasoning", "compaction"})
+_OUTPUT_ITEM_EVENT_TYPES: Final = frozenset({"response.output_item.added", "response.output_item.done"})
+_REASONING_ITEM_EVENT_TYPES: Final = frozenset(
+    {
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+    }
+)
+_CONTENT_PART_EVENT_TYPES: Final = frozenset({"response.content_part.added", "response.content_part.done"})
+
+
+class _UsageExtraFields(ExtraItemsTypedDict, total=False, extra_items=object):
+    pass
 
 
 def _apply_nested_drop_params(params: dict[str, object], additional_drop_params: list[str] | None) -> dict[str, object]:
@@ -44,9 +87,18 @@ def _output_token_detail(details: object, field: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def _is_object_sequence(
-    value: object,
-) -> TypeGuard[Sequence[object]]:  # guard-ok: only the positive list branch narrows the wire collection
+def _cache_write_lifetimes(cache_write_tokens_details: object) -> CacheCreationTokenDetails | None:
+    """OpenAI Responses splits `cache_write_tokens` into `ttl_30m_tokens` and `ttl_12h_tokens`."""
+    ttl_30m_tokens: Final = _output_token_detail(cache_write_tokens_details, "ttl_30m_tokens")
+    ttl_12h_tokens: Final = _output_token_detail(cache_write_tokens_details, "ttl_12h_tokens")
+    if ttl_30m_tokens is None and ttl_12h_tokens is None:
+        return None
+    return CacheCreationTokenDetails(
+        ephemeral_30m_input_tokens=ttl_30m_tokens, ephemeral_12h_input_tokens=ttl_12h_tokens
+    )
+
+
+def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: a list is a Sequence of anything
     return isinstance(value, list)
 
 
@@ -56,7 +108,27 @@ def _is_object_dict(
     return isinstance(value, dict)
 
 
-_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object])
+def _prompt_tokens_details_wrapper(details: object) -> PromptTokensDetailsWrapper:
+    if _is_object_dict(details):
+        input_details: Final = InputTokensDetails.model_validate(details)
+        input_fields: Final = decoded_json_object(input_details.model_dump(exclude={"cache_write_tokens_details"}))
+        return PromptTokensDetailsWrapper(
+            **input_fields,
+            cache_creation_token_details=_cache_write_lifetimes(input_details.cache_write_tokens_details),
+        )
+    return PromptTokensDetailsWrapper(
+        cached_tokens=getattr(details, "cached_tokens", None),
+        audio_tokens=getattr(details, "audio_tokens", None),
+        text_tokens=getattr(details, "text_tokens", None),
+        image_tokens=getattr(details, "image_tokens", None),
+        cached_tokens_details=getattr(details, "cached_tokens_details", None),
+        video_tokens=getattr(details, "video_tokens", None),
+        cache_write_tokens=getattr(details, "cache_write_tokens", None),
+        cache_creation_token_details=_cache_write_lifetimes(getattr(details, "cache_write_tokens_details", None)),
+        cache_type=getattr(details, "cache_type", None),
+        web_search_requests=getattr(details, "web_search_requests", None),
+        google_maps_grounding_requests=getattr(details, "google_maps_grounding_requests", None),
+    )
 
 
 def normalize_responses_api_stream_options(
@@ -80,108 +152,32 @@ def _as_input_text_part(part: object) -> object:
     return part
 
 
+_RequestInputT: Final = TypeVar("_RequestInputT")
+_StreamEventT: Final = TypeVar("_StreamEventT", bound=BaseModel)
+
+
+def _provider_mapped_params(
+    config: BaseResponsesAPIConfig,
+    params: ResponsesAPIOptionalRequestParams,
+    model: str,
+    drop_params: bool,
+    declared_reasoning_efforts: Collection[str] | None,
+) -> Mapping[str, object]:
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    if (
+        declared_reasoning_efforts is not None
+        and isinstance(config, OpenAIResponsesAPIConfig)
+        and config.honors_declared_reasoning_efforts()
+    ):
+        return config.map_openai_params_for_deployment(
+            params, model, drop_params, declared_reasoning_efforts=declared_reasoning_efforts
+        )
+    return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
+
+
 class ResponsesAPIRequestUtils:
     """Helper utils for constructing ResponseAPI requests"""
-
-    _COLLABORATION_FUNCTIONS: Final = frozenset({"spawn_agent", "send_message", "followup_task"})
-
-    @classmethod
-    def _is_collaboration_function_call(cls, item: Mapping[str, object]) -> bool:
-        return (
-            item.get("type") == "function_call"
-            and item.get("name") in cls._COLLABORATION_FUNCTIONS
-            and item.get("namespace") in (None, "collaboration")
-        )
-
-    @classmethod
-    def _collaboration_arguments_with_marker(
-        cls, item: Mapping[str, object], model_id: str
-    ) -> Mapping[str, object] | None:
-        if not cls._is_collaboration_function_call(item):
-            return None
-        if item.get("encrypted_function_args") is not None:
-            return None
-        arguments: Final = item.get("arguments")
-        if not isinstance(arguments, str):
-            return None
-        try:
-            parsed: Final = _JSON_OBJECT_ADAPTER.validate_json(arguments)
-        except (TypeError, ValueError):
-            return None
-        message: Final = parsed.get("message")
-        if not isinstance(message, str):
-            return None
-        parsed["message"] = cls.wrap_encrypted_content_with_model_id(message, model_id)
-        return {**item, "arguments": json.dumps(parsed, separators=(",", ":"))}
-
-    @classmethod
-    def wrap_encrypted_collaboration_arguments(cls, item: object, model_id: str) -> None:
-        if _is_object_dict(item):
-            updated: Final = cls._collaboration_arguments_with_marker(item, model_id)
-            if updated is not None:
-                item.update(updated)
-            return
-        if isinstance(item, BaseModel):
-            item_data: Final = _JSON_OBJECT_ADAPTER.validate_python(item.model_dump(exclude_none=True))
-            updated_item: Final = cls._collaboration_arguments_with_marker(item_data, model_id)
-            if updated_item is not None:
-                item.__setattr__("arguments", updated_item["arguments"])
-
-    @classmethod
-    def get_collaboration_model_id_from_item(cls, item: Mapping[str, object]) -> str | None:
-        for field in ("content", "output"):
-            if not _is_object_sequence(parts := item.get(field)):
-                continue
-            for block in parts:
-                if not _is_object_dict(block) or block.get("type") != "encrypted_content":
-                    continue
-                if not isinstance(encrypted_content := block.get("encrypted_content"), str):
-                    continue
-                model_id, _ = cls.unwrap_encrypted_content_with_model_id(encrypted_content)
-                if model_id is not None:
-                    return model_id
-        arguments: Final = item.get("arguments")
-        if not cls._is_collaboration_function_call(item) or not isinstance(arguments, str):
-            return None
-        try:
-            parsed: Final = _JSON_OBJECT_ADAPTER.validate_json(arguments)
-        except (TypeError, ValueError):
-            return None
-        message: Final = parsed.get("message")
-        if not isinstance(message, str):
-            return None
-        return cls.unwrap_encrypted_content_with_model_id(message)[0]
-
-    @classmethod
-    def _restore_collaboration_arguments(cls, item: Mapping[str, object]) -> str | None:
-        if not cls._is_collaboration_function_call(item):
-            return
-        arguments: Final = item.get("arguments")
-        if not isinstance(arguments, str):
-            return
-        try:
-            parsed: Final = _JSON_OBJECT_ADAPTER.validate_json(arguments)
-        except (TypeError, ValueError):
-            return
-        message: Final = parsed.get("message")
-        if not isinstance(message, str):
-            return
-        restored_content: Final = cls.unwrap_encrypted_content_with_model_id(message)
-        unwrapped: Final = restored_content[1]
-        if unwrapped == message:
-            return
-        parsed["message"] = unwrapped
-        return json.dumps(parsed, separators=(",", ":"))
-
-    @classmethod
-    def _restore_encrypted_content_block(cls, block: object) -> object:
-        if not _is_object_dict(block):
-            return block
-        encrypted_content: Final = block.get("encrypted_content")
-        if not isinstance(encrypted_content, str):
-            return block
-        _, unwrapped = cls.unwrap_encrypted_content_with_model_id(encrypted_content)
-        return {**block, "encrypted_content": unwrapped} if unwrapped != encrypted_content else block
 
     @staticmethod
     def shape_prompt_managed_message_for_responses(message: object) -> object:
@@ -278,6 +274,20 @@ class ResponsesAPIRequestUtils:
         }
 
     @staticmethod
+    def merge_provider_specific_headers(
+        extra_headers: Mapping[str, object] | None,
+        provider_specific_header: object,
+        custom_llm_provider: str | None,
+    ) -> dict[str, object] | None:  # mutable-ok: legacy Responses request fields require a dict
+        scoped_headers: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+            provider_specific_header=_PROVIDER_SPECIFIC_HEADER_ADAPTER.validate_python(provider_specific_header),
+            custom_llm_provider=custom_llm_provider,
+        )
+        if extra_headers is None and not scoped_headers:
+            return None
+        return {**(extra_headers or {}), **scoped_headers}
+
+    @staticmethod
     def _check_valid_arg(
         supported_params: list[str] | None,
         non_default_params: dict,
@@ -305,8 +315,9 @@ class ResponsesAPIRequestUtils:
         model: str,
         responses_api_provider_config: BaseResponsesAPIConfig,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,
-        allowed_openai_params: list[str] | None = None,
+        allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
+        declared_reasoning_efforts: Collection[str] | None = None,
     ) -> dict:
         """
         Get optional parameters for the responses API.
@@ -330,7 +341,7 @@ class ResponsesAPIRequestUtils:
         non_default_params: Final = cast(dict, response_api_optional_params)
         # Check for unsupported parameters
         ResponsesAPIRequestUtils._check_valid_arg(
-            supported_params=supported_params + (allowed_openai_params or []),
+            supported_params=[*supported_params, *allowed_openai_param_names(allowed_openai_params)],
             non_default_params=non_default_params,
             drop_params=should_drop_params,
             custom_llm_provider=responses_api_provider_config.custom_llm_provider,
@@ -339,10 +350,12 @@ class ResponsesAPIRequestUtils:
 
         # Map parameters to provider-specific format
         mapped_params: Final[dict[str, object]] = TypeAdapter(dict[str, object]).validate_python(
-            responses_api_provider_config.map_openai_params(
-                response_api_optional_params=response_api_optional_params,
-                model=model,
-                drop_params=should_drop_params,
+            _provider_mapped_params(
+                responses_api_provider_config,
+                response_api_optional_params,
+                model,
+                should_drop_params,
+                declared_reasoning_efforts,
             ),
             strict=True,
         )
@@ -357,7 +370,7 @@ class ResponsesAPIRequestUtils:
         return apply_openai_param_overrides(
             optional_params=params_with_normalized_stream_options,
             non_default_params=non_default_params,
-            allowed_openai_params=allowed_openai_params or [],
+            allowed_openai_params=allowed_openai_params,
         )
 
     @staticmethod
@@ -420,7 +433,7 @@ class ResponsesAPIRequestUtils:
     def update_responses_api_response_id_with_model_id(
         responses_api_response: ResponsesAPIResponse,
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, object] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
     ) -> ResponsesAPIResponse: 
         ...
 
@@ -429,7 +442,7 @@ class ResponsesAPIRequestUtils:
     def update_responses_api_response_id_with_model_id(
         responses_api_response: dict[str, object],
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, object] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         ...
 
@@ -439,7 +452,7 @@ class ResponsesAPIRequestUtils:
     def update_responses_api_response_id_with_model_id(
         responses_api_response: ResponsesAPIResponse | dict[str, Any],
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, Any] | None = None,
+        litellm_metadata: Mapping[str, Any] | None = None,
     ) -> ResponsesAPIResponse | dict[str, object]:
         """Update the responses_api_response_id with model_id and custom_llm_provider.
 
@@ -530,6 +543,95 @@ class ResponsesAPIRequestUtils:
     _decode_encrypted_item_id = decode_encrypted_item_id
 
     @staticmethod
+    def affinity_model_id(litellm_metadata: Mapping[str, object] | None) -> str | None:
+        if not litellm_metadata or not litellm_metadata.get("encrypted_content_affinity_enabled"):
+            return None
+        model_info: Final = litellm_metadata.get("model_info")
+        model_id: Final = model_info.get("id") if _is_object_dict(model_info) else None
+        return model_id if isinstance(model_id, str) and model_id else None
+
+    @staticmethod
+    def affinity_item_id(item_type: object, item_id: object, encrypted_content: object, model_id: str) -> str | None:
+        """The ``encitem_`` id an output item carries under encrypted-content affinity, or ``None`` to keep its id.
+
+        Reasoning and compaction items qualify by type, so a stream encodes them before their
+        ``encrypted_content`` arrives and every event agrees with the final response.
+        """
+        if not isinstance(item_id, str) or not item_id:
+            return None
+        if ResponsesAPIRequestUtils.decode_encrypted_item_id(item_id) is not None:
+            return None
+        encrypted_type: Final = isinstance(item_type, str) and item_type in _ENCRYPTED_OUTPUT_ITEM_TYPES
+        if not encrypted_type and not (isinstance(encrypted_content, str) and encrypted_content):
+            return None
+        return ResponsesAPIRequestUtils._build_encrypted_item_id(model_id, item_id)
+
+    @staticmethod
+    def _reasoning_event_item_id(event_type: object, part_type: object, item_id: object, model_id: str) -> str | None:
+        if not isinstance(event_type, str):
+            return None
+        scoped_to_reasoning: Final = event_type in _REASONING_ITEM_EVENT_TYPES or (
+            event_type in _CONTENT_PART_EVENT_TYPES and part_type == "reasoning_text"
+        )
+        if not scoped_to_reasoning:
+            return None
+        return ResponsesAPIRequestUtils.affinity_item_id("reasoning", item_id, None, model_id)
+
+    @staticmethod
+    def _affinity_item_updates(
+        item_type: object, item_id: object, encrypted_content: object, model_id: str
+    ) -> Mapping[str, str]:
+        encoded_id: Final = ResponsesAPIRequestUtils.affinity_item_id(item_type, item_id, encrypted_content, model_id)
+        wrapped: Final = (
+            ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(encrypted_content, model_id)
+            if isinstance(encrypted_content, str) and encrypted_content
+            else None
+        )
+        return MappingProxyType(
+            {key: value for key, value in (("id", encoded_id), ("encrypted_content", wrapped)) if value is not None}
+        )
+
+    @staticmethod
+    def encode_stream_event_for_affinity(event: _StreamEventT, model_id: str) -> _StreamEventT:
+        """The stream event with the item id and wrapped ``encrypted_content`` the final response carries."""
+        event_type: Final = attribute_or_none(event, "type")
+        if isinstance(event_type, str) and event_type in _OUTPUT_ITEM_EVENT_TYPES:
+            item: Final = attribute_or_none(event, "item")
+            if not isinstance(item, BaseModel):
+                return event
+            item_updates: Final = ResponsesAPIRequestUtils._affinity_item_updates(
+                attribute_or_none(item, "type"),
+                attribute_or_none(item, "id"),
+                attribute_or_none(item, "encrypted_content"),
+                model_id,
+            )
+            return event.model_copy(update={"item": item.model_copy(update=item_updates)}) if item_updates else event
+        part: Final = attribute_or_none(event, "part")
+        encoded_item_id: Final = ResponsesAPIRequestUtils._reasoning_event_item_id(
+            event_type,
+            part.get("type") if _is_object_dict(part) else attribute_or_none(part, "type"),
+            attribute_or_none(event, "item_id"),
+            model_id,
+        )
+        return event if encoded_item_id is None else event.model_copy(update={"item_id": encoded_item_id})
+
+    @staticmethod
+    def affinity_encoded_stream_event(event: Mapping[str, object], model_id: str) -> dict[str, object] | None:
+        """The JSON stream event with the ids and wrapped content the final response carries, or ``None``."""
+        event_type: Final = event.get("type")
+        item: Final = event.get("item")
+        if isinstance(event_type, str) and event_type in _OUTPUT_ITEM_EVENT_TYPES and _is_object_dict(item):
+            item_updates: Final = ResponsesAPIRequestUtils._affinity_item_updates(
+                item.get("type"), item.get("id"), item.get("encrypted_content"), model_id
+            )
+            return {**event, "item": {**item, **item_updates}} if item_updates else None
+        part: Final = event.get("part")
+        encoded_item_id: Final = ResponsesAPIRequestUtils._reasoning_event_item_id(
+            event_type, part.get("type") if _is_object_dict(part) else None, event.get("item_id"), model_id
+        )
+        return None if encoded_item_id is None else {**event, "item_id": encoded_item_id}
+
+    @staticmethod
     def wrap_encrypted_content_with_model_id(encrypted_content: str, model_id: str) -> str:
         """Wrap encrypted_content with model_id metadata for affinity routing.
 
@@ -584,7 +686,7 @@ class ResponsesAPIRequestUtils:
         response: Union["ResponsesAPIResponse", dict[str, object]],
         model_id: str | None,
     ) -> Union["ResponsesAPIResponse", dict[str, object]]:
-        """Rewrite item IDs for output items that contain ``encrypted_content``.
+        """Rewrite item IDs for reasoning, compaction and other output items that contain ``encrypted_content``.
 
         Encodes ``model_id`` into the item ID so that follow-up requests can be
         routed back to the originating deployment without any cache lookup.
@@ -601,76 +703,33 @@ class ResponsesAPIRequestUtils:
         else:
             output = getattr(response, "output", None)
 
-        if not _is_object_sequence(output):
+        items: Final = as_object_list(output)
+        if items is None:
             return response
 
-        for item in output:
+        for item in items:
             if _is_object_dict(item):
-                ResponsesAPIRequestUtils.wrap_encrypted_collaboration_arguments(item, model_id)
-                item_id = item.get("id")
-                encrypted_content = item.get("encrypted_content")
-
-                if encrypted_content and isinstance(encrypted_content, str):
-                    # Always wrap encrypted_content with model_id for redundancy
-                    item["encrypted_content"] = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
-                        encrypted_content, model_id
+                item.update(
+                    ResponsesAPIRequestUtils._affinity_item_updates(
+                        item.get("type"), item.get("id"), item.get("encrypted_content"), model_id
                     )
-                    # Also encode the ID if present
-                    if item_id and isinstance(item_id, str):
-                        item["id"] = ResponsesAPIRequestUtils._build_encrypted_item_id(model_id, item_id)
-            else:
-                item_id = getattr(item, "id", None)
-                encrypted_content = getattr(item, "encrypted_content", None)
-                ResponsesAPIRequestUtils.wrap_encrypted_collaboration_arguments(item, model_id)
-
-                if encrypted_content and isinstance(encrypted_content, str):
-                    # Always wrap encrypted_content with model_id for redundancy
-                    try:
-                        item.__setattr__(
-                            "encrypted_content",
-                            ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(encrypted_content, model_id),
-                        )
-                    except AttributeError:
-                        pass
-                    # Also encode the ID if present
-                    if item_id and isinstance(item_id, str):
-                        try:
-                            item.__setattr__("id", ResponsesAPIRequestUtils._build_encrypted_item_id(model_id, item_id))
-                        except AttributeError:
-                            pass
+                )
+                continue
+            for key, value in ResponsesAPIRequestUtils._affinity_item_updates(
+                attribute_or_none(item, "type"),
+                attribute_or_none(item, "id"),
+                attribute_or_none(item, "encrypted_content"),
+                model_id,
+            ).items():
+                try:
+                    setattr(item, key, value)
+                except AttributeError:
+                    pass
 
         return response
 
     @staticmethod
-    @overload
-    def restore_encrypted_content_item_ids_in_input(request_input: str) -> str: ...
-
-    @staticmethod
-    @overload
-    def restore_encrypted_content_item_ids_in_input(request_input: ResponseInputParam) -> ResponseInputParam: ...
-
-    @staticmethod
-    @overload
-    def restore_encrypted_content_item_ids_in_input(
-        request_input: str | ResponseInputParam,
-    ) -> str | ResponseInputParam: ...
-
-    @staticmethod
-    @overload
-    def restore_encrypted_content_item_ids_in_input(
-        request_input: list[object],
-    ) -> list[object]: ...  # mutable-ok: the public list input contract returns a shallow list copy
-
-    @staticmethod
-    @overload
-    def restore_encrypted_content_item_ids_in_input(request_input: None) -> None: ...
-
-    @staticmethod
-    @overload
-    def restore_encrypted_content_item_ids_in_input(request_input: object) -> object: ...
-
-    @staticmethod
-    def restore_encrypted_content_item_ids_in_input(request_input: object) -> object:
+    def restore_encrypted_content_item_ids_in_input(request_input: _RequestInputT) -> _RequestInputT:
         """Decode litellm-encoded item IDs in request input back to original IDs.
 
         Called before forwarding the request to the upstream provider so the
@@ -680,12 +739,11 @@ class ResponsesAPIRequestUtils:
         1. Items with encoded IDs (encitem_...)
         2. Items with wrapped encrypted_content (litellm_enc:...)
         """
-        if not _is_object_sequence(request_input):
+        if not isinstance(request_input, list):
             return request_input
 
-        restored_input: Final = [dict(item) if _is_object_dict(item) else item for item in request_input]
-        for item in restored_input:
-            if _is_object_dict(item):
+        for item in request_input:
+            if isinstance(item, dict):
                 item_id = item.get("id")
                 if item_id and isinstance(item_id, str):
                     decoded = ResponsesAPIRequestUtils.decode_encrypted_item_id(item_id)
@@ -700,183 +758,8 @@ class ResponsesAPIRequestUtils:
                     ) = ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)
                     if unwrapped != encrypted_content:
                         item["encrypted_content"] = unwrapped
-                for field in ("content", "output"):
-                    if _is_object_sequence(parts := item.get(field)):
-                        item[field] = [
-                            ResponsesAPIRequestUtils._restore_encrypted_content_block(block) for block in parts
-                        ]
-                if (restored_arguments := ResponsesAPIRequestUtils._restore_collaboration_arguments(item)) is not None:
-                    item["arguments"] = restored_arguments
 
-        return restored_input
-
-    @staticmethod
-    def _normalize_call_id_for_provider(
-        call_id: str,
-        model: str | None,
-        custom_llm_provider: str | None,
-    ) -> str:
-        from litellm.litellm_core_utils.prompt_templates.factory import (
-            THOUGHT_SIGNATURE_SEPARATOR,
-        )
-        from litellm.utils import is_gemini_model, remove_thought_signature_from_id
-
-        if is_gemini_model(model=model, custom_llm_provider=custom_llm_provider):
-            return call_id
-        return remove_thought_signature_from_id(call_id, THOUGHT_SIGNATURE_SEPARATOR)
-
-    @staticmethod
-    def _provider_uses_openai_response_item_ids(
-        custom_llm_provider: str | None,
-        model: str | None = None,
-    ) -> bool:
-        if custom_llm_provider is None:
-            return False
-
-        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-        from litellm.utils import ProviderConfigManager
-
-        config: Final = ProviderConfigManager.get_provider_responses_api_config(
-            provider=custom_llm_provider,
-            model=model,
-        )
-        return isinstance(config, OpenAIResponsesAPIConfig)
-
-    @staticmethod
-    def _normalize_function_call_item_id_for_provider(
-        item_id: str,
-        model: str | None,
-        custom_llm_provider: str | None,
-    ) -> str:
-        item_id = ResponsesAPIRequestUtils._normalize_call_id_for_provider(
-            call_id=item_id,
-            model=model,
-            custom_llm_provider=custom_llm_provider,
-        )
-        if not ResponsesAPIRequestUtils._provider_uses_openai_response_item_ids(
-            custom_llm_provider=custom_llm_provider,
-            model=model,
-        ):
-            return item_id
-
-        for prefix in ("call_", "tooluse_", "toolu_vrtx_"):
-            if item_id.startswith(prefix):
-                return f"fc_{item_id[len(prefix) :]}"
-        return item_id
-
-    @staticmethod
-    def _should_drop_reasoning_item_id_for_provider(
-        item_id: str,
-        custom_llm_provider: str | None,
-    ) -> bool:
-        if custom_llm_provider not in {"openai", "azure"}:
-            return False
-        return not item_id.startswith("rs_")
-
-    @staticmethod
-    def _should_drop_function_call_item_id_for_provider(
-        item_id: str,
-        custom_llm_provider: str | None,
-    ) -> bool:
-        if custom_llm_provider not in {"openai", "azure"}:
-            return False
-        return not item_id.startswith("fc_")
-
-    @staticmethod
-    def _should_drop_message_item_id_for_provider(
-        item_id: str,
-        custom_llm_provider: str | None,
-    ) -> bool:
-        if custom_llm_provider not in {"openai", "azure"}:
-            return False
-        return not item_id.startswith("msg_")
-
-    @staticmethod
-    @overload
-    def normalize_replayed_item_ids_in_input(
-        request_input: str | ResponseInputParam, model: str | None, custom_llm_provider: str | None
-    ) -> str | ResponseInputParam: ...
-
-    @staticmethod
-    @overload
-    def normalize_replayed_item_ids_in_input(
-        request_input: object, model: str | None, custom_llm_provider: str | None
-    ) -> object: ...
-
-    @staticmethod
-    def normalize_replayed_item_ids_in_input(
-        request_input: object,
-        model: str | None,
-        custom_llm_provider: str | None,
-    ) -> object:
-        if not _is_object_sequence(request_input):
-            return request_input
-
-        normalized_input: Final = [dict(item) if _is_object_dict(item) else item for item in request_input]
-        for item in normalized_input:
-            if not _is_object_dict(item):
-                continue
-
-            item_type = item.get("type")
-            if item_type == "function_call":
-                call_id = item.get("call_id")
-                if isinstance(call_id, str) and call_id:
-                    item["call_id"] = ResponsesAPIRequestUtils._normalize_call_id_for_provider(
-                        call_id=call_id,
-                        model=model,
-                        custom_llm_provider=custom_llm_provider,
-                    )
-
-                item_id = item.get("id")
-                if isinstance(item_id, str) and item_id:
-                    normalized_item_id = ResponsesAPIRequestUtils._normalize_function_call_item_id_for_provider(
-                        item_id=item_id,
-                        model=model,
-                        custom_llm_provider=custom_llm_provider,
-                    )
-                    if ResponsesAPIRequestUtils._should_drop_function_call_item_id_for_provider(
-                        item_id=normalized_item_id,
-                        custom_llm_provider=custom_llm_provider,
-                    ):
-                        item.pop("id", None)
-                    else:
-                        item["id"] = normalized_item_id
-            elif item_type == "function_call_output":
-                call_id = item.get("call_id")
-                if isinstance(call_id, str) and call_id:
-                    item["call_id"] = ResponsesAPIRequestUtils._normalize_call_id_for_provider(
-                        call_id=call_id,
-                        model=model,
-                        custom_llm_provider=custom_llm_provider,
-                    )
-            elif item_type == "reasoning":
-                item_id = item.get("id")
-                if (
-                    isinstance(item_id, str)
-                    and item_id
-                    and ResponsesAPIRequestUtils._should_drop_reasoning_item_id_for_provider(
-                        item_id=item_id,
-                        custom_llm_provider=custom_llm_provider,
-                    )
-                ):
-                    item.pop("id", None)
-                    item.pop("status", None)
-            elif item_type == "message":
-                item_id = item.get("id")
-                if (
-                    isinstance(item_id, str)
-                    and item_id
-                    and ResponsesAPIRequestUtils._should_drop_message_item_id_for_provider(
-                        item_id=item_id,
-                        custom_llm_provider=custom_llm_provider,
-                    )
-                ):
-                    item.pop("id", None)
-                    item.pop("status", None)
-
-        return normalized_input
-
-    _normalize_replayed_item_ids_in_input = normalize_replayed_item_ids_in_input
+        return request_input
 
     _restore_encrypted_content_item_ids_in_input = restore_encrypted_content_item_ids_in_input
 
@@ -895,27 +778,32 @@ class ResponsesAPIRequestUtils:
             return
         items: Final = cast(list[object], request_input)  # cast-ok: untyped client json
         stripped: Final = tuple(
-            ResponsesAPIRequestUtils._without_encrypted_reasoning(item)
-            if should_strip is None or (isinstance(item, Mapping) and should_strip(cast(Mapping[str, object], item)))
+            ResponsesAPIRequestUtils.readable_reasoning(reasoning)
+            if (reasoning := ResponsesAPIRequestUtils._encrypted_reasoning_item(item)) is not None
+            and (should_strip is None or should_strip(reasoning))
             else item
             for item in items
         )
         items[:] = (item for item in stripped if item is not None)
 
     @staticmethod
-    def _without_encrypted_reasoning(item: object) -> object | None:
+    def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
         if not isinstance(item, dict):
-            return item
+            return None
         reasoning: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
         if reasoning.get("type") != "reasoning" or not reasoning.get("encrypted_content"):
-            return reasoning
+            return None
+        return reasoning
+
+    @staticmethod
+    def readable_reasoning(reasoning: Mapping[str, object]) -> Mapping[str, object] | None:
         readable: Final = any(
             ResponsesAPIRequestUtils._has_readable_text(reasoning.get(key)) for key in ("summary", "content")
         )
         if not readable:
             return None
         kept: Final[dict[str, object]] = {  # mutable-ok: request item rebuilt without the undecryptable keys
-            key: value for key, value in reasoning.items() if key not in ("encrypted_content", "id")
+            key: value for key, value in reasoning.items() if key not in _REASONING_FIELDS_ONLY_ITS_ORIGIN_RESOLVES
         }
         return kept
 
@@ -989,6 +877,12 @@ class ResponsesAPIRequestUtils:
                 custom_llm_provider=custom_llm_provider,
                 model_id=model_id,
                 response_id=decoded_response_id,
+            )
+        except ValueError:
+            return DecodedResponseId(
+                custom_llm_provider=None,
+                model_id=None,
+                response_id=response_id,
             )
         except Exception as e:
             verbose_logger.debug("Error decoding response_id '%s': %s", response_id, e)
@@ -1336,9 +1230,9 @@ class ResponsesAPIRequestUtils:
 
     @staticmethod
     def _update_container_ids_in_response(
-        responses_api_response: ResponsesAPIResponse | dict[str, Any],
+        responses_api_response: ResponsesAPIResponse | dict[str, object],
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, Any] | None = None,
+        litellm_metadata: Mapping[str, Any] | None = None,
     ) -> ResponsesAPIResponse | dict[str, object]:
         """Encode container IDs in the response output with provider/model info.
 
@@ -1350,15 +1244,16 @@ class ResponsesAPIRequestUtils:
         model_id: Final = model_info.get("id")
 
         # Get the output list
-        if isinstance(responses_api_response, dict):
-            output = responses_api_response.get("output", [])
-        else:
-            output = getattr(responses_api_response, "output", [])
+        output: Final = (
+            responses_api_response.get("output", [])
+            if isinstance(responses_api_response, dict)
+            else attribute_or_none(responses_api_response, "output")
+        )
 
         if not output:
             return responses_api_response
 
-        for item in output:
+        for item in iter_items(output):
             ResponsesAPIRequestUtils.encode_container_id_on_output_item(
                 item=item,
                 custom_llm_provider=custom_llm_provider,
@@ -1417,7 +1312,7 @@ class ResponsesAPIRequestUtils:
         """
         from starlette.datastructures import Headers
 
-        from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import (
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
             MCPRequestHandler,
         )
 
@@ -1480,75 +1375,15 @@ class ResponsesAPIRequestUtils:
 
 class ResponseAPILoggingUtils:
     @staticmethod
-    def coerce_response_api_usage(usage_input: object) -> ResponseAPIUsage | None:
-        if isinstance(usage_input, ResponseAPIUsage):
-            return usage_input
-        if not isinstance(usage_input, Mapping):
-            return None
-        try:
-            raw: Final = TypeAdapter(Mapping[str, object]).validate_python(usage_input)
-            input_tokens: Final = raw.get("input_tokens")
-            output_tokens: Final = raw.get("output_tokens")
-            total: Final = raw.get("total_tokens")
-            normalized: Final = {
-                **raw,
-                **(
-                    {"input_tokens_details": raw["input_token_details"]}
-                    if raw.get("input_tokens_details") is None and "input_token_details" in raw
-                    else {}
-                ),
-                **(
-                    {"output_tokens_details": raw["output_token_details"]}
-                    if raw.get("output_tokens_details") is None and "output_token_details" in raw
-                    else {}
-                ),
-                **(
-                    {"total_tokens": input_tokens + output_tokens}
-                    if total is None
-                    and isinstance(input_tokens, (int, float))
-                    and isinstance(output_tokens, (int, float))
-                    else {}
-                ),
-            }
-            return TypeAdapter(ResponseAPIUsage).validate_python(normalized)
-        except Exception:  # noqa: BLE001  # malformed optional usage must not interrupt logging
-            return None
-
-    _coerce_response_api_usage = coerce_response_api_usage
-
-    @staticmethod
     def is_response_api_usage(usage: Mapping[str, object] | ResponseAPIUsage) -> bool:
         """returns True if usage is from OpenAI Response API"""
         if isinstance(usage, ResponseAPIUsage):
             return True
-        return "input_tokens" in usage and "output_tokens" in usage
+        if "input_tokens" in usage and "output_tokens" in usage:
+            return True
+        return False
 
     _is_response_api_usage = is_response_api_usage
-
-    @staticmethod
-    def _normalized_usage_mapping(usage: Mapping[str, object]) -> Mapping[str, object]:
-        input_tokens: Final = usage.get("input_tokens")
-        output_tokens: Final = usage.get("output_tokens")
-        return {
-            **usage,
-            **(
-                {"input_tokens_details": usage["input_token_details"]}
-                if usage.get("input_tokens_details") is None and "input_token_details" in usage
-                else {}
-            ),
-            **(
-                {"output_tokens_details": usage["output_token_details"]}
-                if usage.get("output_tokens_details") is None and "output_token_details" in usage
-                else {}
-            ),
-            **(
-                {"total_tokens": input_tokens + output_tokens}
-                if usage.get("total_tokens") is None
-                and isinstance(input_tokens, int)
-                and isinstance(output_tokens, int)
-                else {}
-            ),
-        }
 
     @staticmethod
     def transform_response_api_usage_to_chat_usage(
@@ -1573,35 +1408,31 @@ class ResponseAPILoggingUtils:
             )
         if isinstance(usage_input, Usage):
             return usage_input
-        if isinstance(usage_input, Mapping) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
-            return Usage.model_validate(usage_input)
-        response_api_usage: Final = (
-            ResponseAPIUsage.model_validate(ResponseAPILoggingUtils._normalized_usage_mapping(usage_input))
-            if isinstance(usage_input, Mapping)
-            else usage_input
-        )
+        if isinstance(usage_input, dict) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
+            return Usage(**usage_input)
+        response_api_usage: ResponseAPIUsage
+        if isinstance(usage_input, dict):
+            usage_input = dict(usage_input)  # shallow copy; avoid mutating caller
+            # Realtime *_token_details → *_tokens_details when unset.
+            if usage_input.get("input_tokens_details") is None and "input_token_details" in usage_input:
+                usage_input["input_tokens_details"] = usage_input["input_token_details"]
+            if usage_input.get("output_tokens_details") is None and "output_token_details" in usage_input:
+                usage_input["output_tokens_details"] = usage_input["output_token_details"]
+            if usage_input.get("total_tokens") is None:
+                input_tokens: Final = usage_input.get("input_tokens")
+                output_tokens: Final = usage_input.get("output_tokens")
+                if isinstance(input_tokens, int) and isinstance(output_tokens, int):
+                    usage_input["total_tokens"] = input_tokens + output_tokens
+            response_api_usage = ResponseAPIUsage(**usage_input)
+        else:
+            response_api_usage = usage_input
         prompt_tokens: Final[int] = response_api_usage.input_tokens or 0
         completion_tokens: Final[int] = response_api_usage.output_tokens or 0
-        prompt_tokens_details: PromptTokensDetailsWrapper | None = None
-        if response_api_usage.input_tokens_details:
-            if isinstance(response_api_usage.input_tokens_details, dict):
-                prompt_tokens_details = PromptTokensDetailsWrapper(**response_api_usage.input_tokens_details)
-            else:
-                prompt_tokens_details = PromptTokensDetailsWrapper(
-                    cached_tokens=getattr(response_api_usage.input_tokens_details, "cached_tokens", None),
-                    audio_tokens=getattr(response_api_usage.input_tokens_details, "audio_tokens", None),
-                    text_tokens=getattr(response_api_usage.input_tokens_details, "text_tokens", None),
-                    image_tokens=getattr(response_api_usage.input_tokens_details, "image_tokens", None),
-                    cached_tokens_details=getattr(
-                        response_api_usage.input_tokens_details, "cached_tokens_details", None
-                    ),
-                    video_tokens=getattr(response_api_usage.input_tokens_details, "video_tokens", None),
-                    cache_write_tokens=getattr(response_api_usage.input_tokens_details, "cache_write_tokens", None),
-                    web_search_requests=getattr(response_api_usage.input_tokens_details, "web_search_requests", None),
-                    google_maps_grounding_requests=getattr(
-                        response_api_usage.input_tokens_details, "google_maps_grounding_requests", None
-                    ),
-                )
+        prompt_tokens_details: Final = (
+            _prompt_tokens_details_wrapper(response_api_usage.input_tokens_details)
+            if response_api_usage.input_tokens_details
+            else None
+        )
         completion_tokens_details: CompletionTokensDetailsWrapper | None = None
         output_tokens_details: Final[OutputTokensDetails | None] = getattr(
             response_api_usage, "output_tokens_details", None
@@ -1625,20 +1456,22 @@ class ResponseAPILoggingUtils:
                 audio_tokens=audio_tokens,
             )
 
-        extra_usage_fields: Final = {
-            key: value
-            for key, value in (response_api_usage.model_extra or {}).items()
-            if key
-            not in (
-                "input_token_details",
-                "output_token_details",
-                "prompt_tokens",
-                "completion_tokens",
-                "total_tokens",
-                "prompt_tokens_details",
-                "completion_tokens_details",
-            )
-        }
+        extra_usage_fields: Final = _UsageExtraFields(
+            **{
+                key: value
+                for key, value in (as_str_mapping(response_api_usage.model_extra) or {}).items()
+                if key
+                not in (
+                    "input_token_details",
+                    "output_token_details",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "prompt_tokens_details",
+                    "completion_tokens_details",
+                )
+            }
+        )
         chat_usage: Final = Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -1655,3 +1488,239 @@ class ResponseAPILoggingUtils:
         return chat_usage
 
     _transform_response_api_usage_to_chat_usage = transform_response_api_usage_to_chat_usage
+
+
+def auto_reasoning_summary(model: str, custom_llm_provider: object) -> ReasoningSummaryLevel:
+    """The summary level the auto summary injects for a target, read from its Responses API config."""
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        provider: Final = (
+            custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
+        )
+    except litellm.exceptions.BadRequestError:
+        return "detailed"
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        provider, model.removeprefix(f"{provider}/")
+    )
+    return "detailed" if responses_config is None else responses_config.auto_reasoning_summary()
+
+
+def opt_in_auto_reasoning_summary(model: str | None, custom_llm_provider: object) -> ReasoningSummaryLevel | None:
+    if not (litellm.reasoning_auto_summary or os.getenv("LITELLM_REASONING_AUTO_SUMMARY", "false").lower() == "true"):
+        return None
+    return "detailed" if model is None else auto_reasoning_summary(model, custom_llm_provider)
+
+
+def reasoning_with_summary_default(
+    reasoning: Mapping[str, object], summary_alias: object, model: str, custom_llm_provider: object
+) -> Mapping[str, object]:
+    if "summary" in reasoning:
+        return {**reasoning}
+    summary: Final = (
+        summary_alias if summary_alias is not None else opt_in_auto_reasoning_summary(model, custom_llm_provider)
+    )
+    return {**reasoning} if summary is None else {**reasoning, "summary": summary}
+
+
+def _openai_model_info(model: str) -> ModelInfo | None:
+    from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
+
+    model_info: Final = lookup_model_info_for_registration(model.removeprefix("responses/"), "openai")
+    return None if isinstance(model_info, ModelInfoLookupMiss) else model_info
+
+
+def _declared_values(values: Sequence[str] | None) -> frozenset[str | None] | None:
+    return None if values is None else frozenset(values)
+
+
+_REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context"})
+
+
+def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
+    model_info: Final = _openai_model_info(model)
+    if model_info is None:
+        return ANY_REASONING_FIELD_VALUES
+    if not model_info.get("supports_reasoning"):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            "summary": REASONING_SUMMARY_VALUES,
+            "mode": _declared_values(model_info.get("reasoning_modes")),
+            "context": _declared_values(model_info.get("reasoning_contexts")),
+        }
+    )
+
+
+_CATALOG_REASONING_FIELDS: Final = (("mode", "reasoning_modes"), ("context", "reasoning_contexts"))
+
+
+def _catalog_values(values: object) -> frozenset[str | None]:
+    return frozenset(value for value in iter_items(values) if isinstance(value, str))
+
+
+def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None]]:
+    if row is None:
+        return {}
+    return {
+        field: _catalog_values(row[key]) for field, key in _CATALOG_REASONING_FIELDS if isinstance(row.get(key), list)
+    }
+
+
+def _with_declared_reasoning_values(
+    defaults: ReasoningFieldValues | None,
+    model: str,
+    custom_llm_provider: str,
+    deployment_model_info: Mapping[str, object] | None,
+) -> ReasoningFieldValues | None:
+    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: read-only view of the legacy registry
+    catalog_row: Final = as_str_mapping(catalog.get(f"{custom_llm_provider}/{model.removeprefix('responses/')}"))
+    overrides: Final = {
+        **_declared_reasoning_values(catalog_row),
+        **_declared_reasoning_values(deployment_model_info),
+    }
+    if not overrides:
+        return defaults
+    return MappingProxyType({**(ANY_REASONING_FIELD_VALUES if defaults is None else defaults), **overrides})
+
+
+def _is_version_number(part: str) -> bool:
+    return part.isdigit() and len(part) <= 2
+
+
+def _splits_a_version(parts: Sequence[str], end: int) -> bool:
+    return end < len(parts) and _is_version_number(parts[end - 1]) and _is_version_number(parts[end])
+
+
+def _hyphen_runs_longest_first(name: str) -> Iterator[str]:
+    parts: Final = name.rsplit("/", 1)[-1].split("-")
+    for length in range(len(parts), 0, -1):
+        yield from (
+            "-".join(parts[start : start + length])
+            for start in range(len(parts) - length + 1)
+            if not _splits_a_version(parts, start + length)
+        )
+
+
+def _openai_catalog_family(name: str) -> str | None:
+    runs: Final = _hyphen_runs_longest_first(name)
+    return next((run for run in runs if OpenAIGPTConfig.is_openai_catalog_model(run)), None)
+
+
+def _openai_catalog_name(name: str) -> str | None:
+    last_segment: Final = name.rsplit("/", 1)[-1]
+    return last_segment if OpenAIGPTConfig.is_openai_catalog_model(last_segment) else None
+
+
+def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models: bool) -> str | None:
+    find: Final = _openai_catalog_family if names_wrap_models else _openai_catalog_name
+    families: Final = (find(name) for name in (base_model, model) if name)
+    return next((family for family in families if family is not None), None)
+
+
+def _default_reasoning_field_values(
+    model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
+) -> ReasoningFieldValues | None:
+    declared: Final = None if responses_config is None else responses_config.reasoning_field_values()
+    if declared is not None:
+        return declared
+    names_wrap_models: Final = responses_config is not None and responses_config.deployment_names_wrap_openai_models()
+    catalog_model: Final = _openai_catalog_model(model, base_model, names_wrap_models)
+    if catalog_model is not None:
+        return _openai_reasoning_field_values(catalog_model)
+    return None if responses_config is None else responses_config.unresolved_model_reasoning_field_values(model)
+
+
+def _reasoning_field_values(
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    responses_config: BaseResponsesAPIConfig | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> ReasoningFieldValues | None:
+    defaults: Final = _default_reasoning_field_values(model, base_model, responses_config)
+    return _with_declared_reasoning_values(defaults, model, custom_llm_provider, deployment_model_info)
+
+
+def _accepts_reasoning_field(key: str, value: object, values_by_field: ReasoningFieldValues) -> bool:
+    if key == "effort":
+        return True
+    if key not in values_by_field:
+        return False
+    allowed: Final = values_by_field[key]
+    return allowed is None or (isinstance(value, str | None) and value in allowed)
+
+
+def _accepted_reasoning(reasoning: Mapping[str, object], values_by_field: ReasoningFieldValues) -> Mapping[str, object]:
+    return {key: value for key, value in reasoning.items() if _accepts_reasoning_field(key, value, values_by_field)}
+
+
+def _additional_drop_paths(additional_drop_params: object) -> tuple[str, ...]:
+    if additional_drop_params.__class__ is not list:
+        return ()
+    return tuple(path for path in iter_items(additional_drop_params) if isinstance(path, str))
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedReasoningFields:
+    refused: tuple[str, ...]
+
+
+def raise_refused_reasoning_fields(refusal: RefusedReasoningFields, model: str, custom_llm_provider: str) -> NoReturn:
+    raise litellm.UnsupportedParamsError(
+        message=(
+            f"{custom_llm_provider} does not support parameters: "
+            f"{[f'reasoning_effort.{key}' for key in refusal.refused]}, for model={model}. "
+            "To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+        ),
+        llm_provider=custom_llm_provider,
+        model=model,
+    )
+
+
+def bridge_reasoning(
+    *,
+    requested: Mapping[str, object],
+    effort_kept: bool,
+    summary_alias: object,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    drop_params: bool,
+    additional_drop_params: object,
+) -> Mapping[str, object] | RefusedReasoningFields | None:
+    from litellm.utils import ProviderConfigManager
+
+    drop_paths: Final = _additional_drop_paths(additional_drop_params)
+    if "reasoning_effort" in drop_paths:
+        return None
+    kept: Final = requested if effort_kept else {key: value for key, value in requested.items() if key != "effort"}
+    with_summary: Final = reasoning_with_summary_default(kept, summary_alias, model, custom_llm_provider)
+    sent: Final = (
+        as_str_mapping(
+            _apply_nested_drop_params({"reasoning_effort": {**with_summary}}, list(drop_paths)).get("reasoning_effort")
+        )
+        or {}
+    )
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, model, api_base
+    )
+    values_by_field: Final = _reasoning_field_values(
+        model, base_model, custom_llm_provider, responses_config, deployment_model_info
+    )
+    accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
+    refused: Final = tuple(
+        key
+        for key, value in sent.items()
+        if key in _REFUSABLE_REASONING_FIELDS and key not in accepted and value is not None
+    )
+    if (
+        refused
+        and not drop_params
+        and responses_config is not None
+        and responses_config.ignores_unsupported_reasoning_fields()
+    ):
+        return RefusedReasoningFields(refused)
+    return (accepted if drop_params else sent) or None

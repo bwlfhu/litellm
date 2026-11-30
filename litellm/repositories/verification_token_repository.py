@@ -4,14 +4,12 @@ VerificationToken repository for database operations on LiteLLM_VerificationToke
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
-from pydantic import BaseModel, TypeAdapter
-
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.verification_token import (
     LiteLLM_VerificationToken,
 )
@@ -74,33 +72,12 @@ _JSON_ENCODED_TOKEN_FIELDS: Final = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class KeyBudgetReset:
-    token: str
-    previous_spend: float
-    previous_reset_at: datetime | None
-    next_reset_at: datetime | None
-
-
-class _ResetTokenResult(BaseModel, frozen=True):
-    token: str
-
-
-def _budget_reset_timestamp(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    return (
-        value.isoformat() if value.tzinfo is None else value.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
-    )
-
-
 class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
     """Repository for verification token (API key) database operations."""
 
     @property
     def _db(self) -> _PrismaVerificationTokenDb:
-        client: Final[_PrismaClientView] = self.prisma_client
-        return client.db
+        return require_attributes(self._connected_client(), _PrismaClientView, "db").db
 
     @property
     def table(self) -> TableActions["PrismaVerificationToken"]:
@@ -113,35 +90,6 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
     @property
     def model_class(self) -> type[LiteLLM_VerificationToken]:
         return LiteLLM_VerificationToken
-
-    async def reset_budgets(self, resets: tuple[KeyBudgetReset, ...]) -> frozenset[str]:
-        if not resets:
-            return frozenset()
-        payload: Final = json.dumps(
-            tuple(
-                {
-                    "token": reset.token,
-                    "previous_spend": reset.previous_spend,
-                    "previous_reset_at": _budget_reset_timestamp(reset.previous_reset_at),
-                    "next_reset_at": _budget_reset_timestamp(reset.next_reset_at),
-                }
-                for reset in resets
-            )
-        )
-        result: Final = await self.prisma_client.db.query_raw(
-            """UPDATE "LiteLLM_VerificationToken" AS current
-               SET spend = GREATEST(COALESCE(current.spend, 0) - pending.previous_spend, 0),
-                   budget_reset_at = pending.next_reset_at
-               FROM jsonb_to_recordset($1::jsonb) AS pending(
-                   token text, previous_spend double precision,
-                   previous_reset_at timestamp, next_reset_at timestamp)
-               WHERE current.token = pending.token
-                 AND current.budget_reset_at IS NOT DISTINCT FROM pending.previous_reset_at
-               RETURNING current.token""",
-            payload,
-        )
-        rows: Final = TypeAdapter(tuple[_ResetTokenResult, ...]).validate_python(result)
-        return frozenset(row.token for row in rows)
 
     def _to_model(self, record: DbRecord | None) -> LiteLLM_VerificationToken | None:
         """Convert a database record to a VerificationToken model."""
@@ -176,9 +124,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(where={"user_id": user_id})
         return self._to_model_list(records)
 
-    async def find_newest_reusable_llm_api_key(
-        self, user_id: str, team_id: str | None
-    ) -> LiteLLM_VerificationToken | None:
+    async def find_newest_reusable_key(self, user_id: str, team_id: str | None) -> LiteLLM_VerificationToken | None:
         records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(
             where={
                 "user_id": user_id,
@@ -190,12 +136,6 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
                         "OR": [
                             {"team_id": None},
                             {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
-                        ]
-                    },
-                    {
-                        "OR": [
-                            {"allowed_routes": {"is_empty": True}},
-                            {"allowed_routes": {"has": "llm_api_routes"}},
                         ]
                     },
                 ],

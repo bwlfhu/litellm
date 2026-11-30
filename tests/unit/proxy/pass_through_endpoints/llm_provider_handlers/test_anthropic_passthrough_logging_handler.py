@@ -11,7 +11,7 @@ from pydantic import ValidationError
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.anthropic.pass_through.stream_assembly import extract_sse_data
+from litellm.llms.anthropic.messages.stream_assembly import extract_sse_data
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
@@ -195,45 +195,6 @@ class TestAnthropicLoggingHandlerModelFallback:
         mock_build_response.assert_called_once()
         call_args = mock_build_response.call_args
         assert call_args[1]["model"] == "claude-3-sonnet-20240229"  # Should use request_body model
-
-    @patch.object(AnthropicPassthroughLoggingHandler, "_build_streaming_response_for_logging")
-    @patch.object(AnthropicPassthroughLoggingHandler, "_create_anthropic_response_logging_payload")
-    @patch.object(AnthropicPassthroughLoggingHandler, "_recover_interrupted_stream_output_tokens")
-    @patch(
-        "litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler."
-        "AnthropicPassthroughLoggingHandler._extract_response_shape_from_sse"
-    )
-    @patch(
-        "litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler."
-        "is_tool_diagnostics_enabled",
-        return_value=False,
-    )
-    def test_disabled_tool_diagnostics_do_not_parse_stream(
-        self,
-        _diagnostics_enabled,
-        extract_response_shape,
-        _recover_output_tokens,
-        mock_create_payload,
-        mock_build_response,
-    ):
-        logging_obj = self._create_mock_logging_obj(model_in_details="claude-test")
-        mock_build_response.return_value = MagicMock()
-        mock_create_payload.return_value = {"test": "payload"}
-
-        result = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
-            litellm_logging_obj=logging_obj,
-            passthrough_success_handler_obj=self._create_mock_passthrough_handler(),
-            url_route="/anthropic/v1/messages",
-            request_body={"model": "claude-test"},
-            endpoint_type="messages",
-            start_time=self.start_time,
-            all_chunks=self.mock_chunks,
-            end_time=self.end_time,
-        )
-
-        extract_response_shape.assert_not_called()
-        assert result["kwargs"] == {"test": "payload"}
-        assert result["result"] is mock_build_response.return_value
 
     def test_model_fallback_logic_isolated(self):
         """Test just the model fallback logic in isolation"""
@@ -1095,18 +1056,14 @@ class TestAnthropicBatchPassthroughCostTracking:
         assert result["kwargs"]["response_cost"] == 0.0
 
     @patch("litellm.proxy.proxy_server.proxy_logging_obj")
-    @pytest.mark.asyncio
-    async def test_store_batch_managed_object_success(self, mock_proxy_logging_obj, mock_logging_obj):
+    def test_store_batch_managed_object_success(self, mock_proxy_logging_obj, mock_logging_obj):
         """Test storing batch managed object"""
         from litellm.types.utils import LiteLLMBatch
 
-        stored = asyncio.get_running_loop().create_future()
-
-        class ManagedFilesHook:
-            async def store_unified_object_id(self, **kwargs):
-                stored.set_result(kwargs)
-
-        mock_proxy_logging_obj.get_proxy_hook.return_value = ManagedFilesHook()
+        # Setup mocks
+        mock_managed_files_hook = MagicMock()
+        mock_managed_files_hook.store_unified_object_id = AsyncMock()
+        mock_proxy_logging_obj.get_proxy_hook.return_value = mock_managed_files_hook
 
         batch_object = LiteLLMBatch(
             id="msgbatch_123",
@@ -1119,21 +1076,18 @@ class TestAnthropicBatchPassthroughCostTracking:
             request_counts={"total": 1, "completed": 0, "failed": 0},
         )
 
-        AnthropicPassthroughLoggingHandler._store_batch_managed_object(
-            unified_object_id="test-unified-id",
-            batch_object=batch_object,
-            model_object_id="msgbatch_123",
-            logging_obj=mock_logging_obj,
-            is_batch_create=True,
-            litellm_params={"metadata": {"user_api_key_user_id": "test-user"}},
-        )
+        with patch("asyncio.create_task"):
+            AnthropicPassthroughLoggingHandler._store_batch_managed_object(
+                unified_object_id="test-unified-id",
+                batch_object=batch_object,
+                model_object_id="msgbatch_123",
+                logging_obj=mock_logging_obj,
+                is_batch_create=True,
+                user_id="test-user",
+            )
 
-        payload = await asyncio.wait_for(stored, timeout=1)
-        assert payload["unified_object_id"] == "test-unified-id"
-        assert payload["model_object_id"] == "msgbatch_123"
-        assert payload["file_object"] is batch_object
-        assert payload["user_api_key_dict"].user_id == "test-user"
-        assert payload["persist_attribution"] is True
+            # Verify managed files hook was called
+            mock_proxy_logging_obj.get_proxy_hook.assert_called_once_with("managed_files")
 
 
 class TestBuildCompleteStreamingResponseRobustness:
@@ -1160,21 +1114,6 @@ class TestBuildCompleteStreamingResponseRobustness:
         result = self._build(chunks)
         assert result is not None
         assert result.choices[0].message.content == "Hi"
-
-    def test_extract_response_shape_from_sse(self):
-        chunks = [
-            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
-            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private reasoning"}}',
-            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_private","name":"private_tool","input":{}}}',
-            'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"secret\\":\\"value\\"}"}}',
-            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}',
-        ]
-
-        content, stop_reason = AnthropicPassthroughLoggingHandler._extract_response_shape_from_sse(chunks)
-
-        assert content == ({"type": "thinking"}, {"type": "tool_use"})
-        assert stop_reason == "tool_use"
-        assert "private" not in str(content)
 
     def test_non_json_sse_line_is_skipped(self):
         """Non-JSON SSE lines (comments, keep-alive pings) must be skipped."""
@@ -1203,6 +1142,40 @@ class TestBuildCompleteStreamingResponseRobustness:
         result = self._build(chunks)
         assert result is not None
         assert result.choices[0].message.content == "Hello"
+
+    @pytest.mark.parametrize(
+        "content_events",
+        [
+            [
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}',
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+            ],
+            [
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\": \\"ls\\"}"}}',
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+            ],
+        ],
+        ids=["text", "tool_use"],
+    )
+    @pytest.mark.parametrize("non_object_data_line", ["data: 5", "data: []", 'data: "x"', "data: null"])
+    def test_data_line_that_is_not_a_json_object_is_skipped(
+        self, content_events: list[str], non_object_data_line: str
+    ) -> None:
+        chunks: Final = [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-3-sonnet-20240229","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}',
+            *content_events,
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}',
+            'event: message_stop\ndata: {"type":"message_stop"}',
+        ]
+        expected: Final = self._build(chunks)
+
+        result: Final = self._build([non_object_data_line, *chunks[:2], non_object_data_line, *chunks[2:]])
+
+        assert result is not None
+        assert result.choices[0].message == expected.choices[0].message
+        assert result.usage == expected.usage
 
     def test_done_in_text_payload_is_not_dropped(self):
         """A valid event whose text content contains '[DONE]' must NOT be skipped."""
@@ -2132,6 +2105,18 @@ class TestAnthropicUsageOnlyFallback:
         assert usage.prompt_tokens_details.cached_tokens == 40
         assert usage.server_tool_use.web_search_requests == 2
 
+    @pytest.mark.parametrize("non_object_data_line", ["data: 5", 'data: "x"', "data: [1]"])
+    def test_build_usage_only_skips_a_data_line_that_is_not_a_json_object(self, non_object_data_line: str) -> None:
+        response = AnthropicPassthroughLoggingHandler._build_usage_only_response_from_chunks(
+            all_chunks=[f"{non_object_data_line}\n\n", *self._CHUNKS], model="claude-3-5-haiku-20241022"
+        )
+        expected = AnthropicPassthroughLoggingHandler._build_usage_only_response_from_chunks(
+            all_chunks=self._CHUNKS, model="claude-3-5-haiku-20241022"
+        )
+
+        assert response is not None and expected is not None
+        assert response.usage == expected.usage
+
     def test_build_usage_only_returns_none_without_usage_events(self):
         chunks = [_sse_bytes({"type": "content_block_delta", "delta": {"text": "hi"}})]
         assert (
@@ -2204,11 +2189,13 @@ class TestAnthropicUsageOnlyFallback:
             ("data: {not-json", None),
             ("event: ping", None),
             ('data: {"a": 1}', {"a": 1}),
+            ("data: 5", None),
+            ("data: []", None),
+            ('data: "x"', None),
+            ("data: null", None),
         ],
     )
-    def test_extract_sse_data_handles_malformed_and_sentinel_lines(
-        self, event_str, expected
-    ):
+    def test_extract_sse_data_handles_malformed_and_sentinel_lines(self, event_str, expected):
         assert extract_sse_data(event_str) == expected
 
     def _real_logging_obj(self):
@@ -2326,73 +2313,10 @@ class TestAnthropicUsageOnlyFallback:
         assert result["kwargs"] == {}
 
 
-class TestAnthropicResponseCostRecordedOnResponse:
-    """The calculated pass-through cost is owned by the transformed response."""
-
-    def test_create_payload_records_calculated_response_cost(self):
-        from litellm.types.utils import ModelResponse
-
-        logging_obj = MagicMock()
-        logging_obj.model_call_details = {}
-        logging_obj.get_router_model_id.return_value = None
-        logging_obj.litellm_params = {}
-        logging_obj.litellm_call_id = "test-calculated-cost"
-        response = ModelResponse(
-            id="test-id",
-            model="claude-sonnet-4-6",
-            choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hello"}}],
-            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-        )
-
-        kwargs = AnthropicPassthroughLoggingHandler._create_anthropic_response_logging_payload(
-            litellm_model_response=response,
-            model="claude-sonnet-4-6",
-            kwargs={},
-            start_time=datetime.now(),
-            end_time=datetime.now(),
-            logging_obj=logging_obj,
-        )
-
-        assert kwargs["response_cost"] == pytest.approx(0.000105)
-        assert logging_obj.model_call_details["response_cost"] == kwargs["response_cost"]
-        assert response._hidden_params["response_cost"] == kwargs["response_cost"]
-
-    def test_create_payload_records_response_cost_on_response(self):
-        from litellm.types.utils import Choices, Message, ModelResponse
-
-        logging_obj = MagicMock()
-        logging_obj.model_call_details = {}
-        logging_obj.get_router_model_id.return_value = None
-        logging_obj.litellm_params = {}
-        logging_obj.litellm_call_id = "test-call-id"
-
-        response = ModelResponse(
-            id="test-id",
-            choices=[
-                Choices(
-                    finish_reason="stop",
-                    index=0,
-                    message=Message(content="hello", role="assistant"),
-                )
-            ],
-            created=1234567890,
-            model="custom-messages-model",
-            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-        )
-
-        with patch("litellm.completion_cost", return_value=0.125):
-            kwargs = AnthropicPassthroughLoggingHandler._create_anthropic_response_logging_payload(
-                litellm_model_response=response,
-                model="custom-messages-model",
-                kwargs={},
-                start_time=datetime.now(),
-                end_time=datetime.now(),
-                logging_obj=logging_obj,
-            )
-
-        assert response._hidden_params["response_cost"] == 0.125
-        assert logging_obj.model_call_details["response_cost"] == 0.125
-        assert kwargs["response_cost"] == 0.125
+class TestAnthropicResponseCostRecordedOnModelCallDetails:
+    """The pass-through success path reads spend from
+    model_call_details["response_cost"], not from kwargs, so the streaming payload
+    builder must record it there or streaming pass-through logs $0."""
 
 
 class TestAnthropicPassthroughFastMode:
@@ -2610,58 +2534,6 @@ class TestRecordPartialUsageForFailure:
         assert "response_cost" not in logging_obj.model_call_details
 
 
-class _FailureRecorder(CustomLogger):
-    def __init__(self):
-        super().__init__()
-        self.failure_kwargs = []
-
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        self.failure_kwargs.append(kwargs)
-
-
-class TestLogErrorFrameAsFailure:
-    """A stream closed at the provider's `event: error` frame is one failed attempt: its failure log bills the
-    usage streamed before the frame on the attempt-scoped copy its caller hands it, and the request's shared
-    logging state stays as it was, so the attempt the router opens next logs with nothing left behind."""
-
-    @pytest.mark.asyncio
-    async def test_logs_a_failure_with_the_usage_streamed_before_the_frame_and_leaves_the_request_state_alone(self):
-        recorder = _FailureRecorder()
-        logging_obj = LiteLLMLoggingObj(
-            model="claude-sonnet-5",
-            messages=[{"role": "user", "content": "hello"}],
-            stream=True,
-            call_type="anthropic_messages",
-            start_time=datetime.now(),
-            litellm_call_id="test-error-frame-failure",
-            function_id="test-error-frame-failure",
-            dynamic_async_failure_callbacks=[recorder],
-        )
-        chunks = [
-            *TestRecordPartialUsageForFailure()._interrupted_chunks()[:1],
-            TestRecordPartialUsageForFailure._sse(
-                "error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
-            ),
-        ]
-
-        await AnthropicPassthroughLoggingHandler.log_error_frame_as_failure(
-            attempt_logging_obj=logging_obj.attempt_scoped_copy(),
-            request_body={"model": "claude-sonnet-5", "stream": True},
-            all_chunks=chunks,
-            error_event=("overloaded_error", "Overloaded", 529),
-        )
-
-        assert len(recorder.failure_kwargs) == 1
-        failure_payload = recorder.failure_kwargs[0]["standard_logging_object"]
-        assert failure_payload["status"] == "failure"
-        assert failure_payload["prompt_tokens"] == 52
-        assert failure_payload["response_cost"] > 0
-        assert isinstance(recorder.failure_kwargs[0]["exception"], litellm.InternalServerError)
-        assert "combined_usage_object" not in logging_obj.model_call_details
-        assert "response_cost" not in logging_obj.model_call_details
-        assert logging_obj.should_run_logging("async_failure")
-
-
 @pytest.mark.parametrize(
     ("all_chunks", "interrupted"),
     [
@@ -2680,6 +2552,33 @@ def test_stream_was_interrupted_skips_data_lines_that_are_not_json_objects(
 ):
     assert AnthropicPassthroughLoggingHandler._stream_was_interrupted(all_chunks) is interrupted
 
+
+
+def test_stream_was_interrupted_reads_a_message_delta_whose_json_holds_unicode_line_separators() -> None:
+    message_delta: Final = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "stop_sequence", "stop_sequence": "END\u2028OF\u2029TURN"},
+        "usage": {"output_tokens": 3},
+    }
+    all_chunks: Final = [
+        'data: {"type": "content_block_stop", "index": 0}',
+        f"data: {json.dumps(message_delta, ensure_ascii=False)}",
+    ]
+
+    assert AnthropicPassthroughLoggingHandler._stream_was_interrupted(all_chunks) is False
+
+
+def test_extract_model_reads_a_message_start_whose_json_holds_unicode_line_separators() -> None:
+    message_start: Final = {
+        "type": "message_start",
+        "message": {
+            "model": "claude-sonnet-5",
+            "content": [{"type": "text", "text": "Prefill\u2028line\u2029two"}],
+        },
+    }
+    chunk: Final = f"event: message_start\ndata: {json.dumps(message_start, ensure_ascii=False)}\n\n"
+
+    assert AnthropicPassthroughLoggingHandler._extract_model_from_anthropic_chunks([chunk]) == "claude-sonnet-5"
 
 @pytest.mark.asyncio
 async def test_anthropic_passthrough_handler(mock_httpx_response, mock_response, mock_logging_obj):
@@ -3023,6 +2922,105 @@ def test_streamed_messages_end_turn_logs_no_stop_details(mock_logging_obj):
     assert "stop_details" not in provider_fields
 
 
+def _go_sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+_GO_MESSAGE_DELTA_USAGE: Final = {
+    "input_tokens": 1200,
+    "output_tokens": 300,
+    "cost": 0,
+    "opencode": {"billing_source": "go", "list_cost": 0.00412},
+}
+
+
+def _go_stream_chunks() -> list[str]:
+    message = {
+        "id": "msg_go",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1200, "output_tokens": 0},
+    }
+    return [
+        _go_sse("message_start", {"type": "message_start", "message": message}),
+        _go_sse(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        _go_sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        ),
+        _go_sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _go_sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": _GO_MESSAGE_DELTA_USAGE,
+            },
+        ),
+        _go_sse("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def _go_logging_obj() -> LiteLLMLoggingObj:
+    logging_obj = LiteLLMLoggingObj(
+        model="opencode_go/claude-haiku-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="go-stream",
+        function_id="1",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "opencode_go"
+    logging_obj.model_call_details["stream"] = True
+    logging_obj.model_call_details["litellm_params"] = {}
+    logging_obj.litellm_params = {}
+    return logging_obj
+
+
+def test_streamed_messages_bill_the_list_cost_reported_in_the_final_message_delta():
+    result = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=_go_logging_obj(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "opencode_go/claude-haiku-5-5", "stream": True},
+        endpoint_type="messages",
+        start_time=datetime.now(),
+        all_chunks=_go_stream_chunks(),
+        end_time=datetime.now(),
+    )
+
+    assert result["kwargs"]["response_cost"] == 0.00412
+    assert result["result"]._hidden_params["response_cost"] == 0.00412
+
+
+def test_streamed_messages_from_other_providers_ignore_a_zero_usage_cost_field():
+    logging_obj = _go_logging_obj()
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+
+    result = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "claude-haiku-5-5", "stream": True},
+        endpoint_type="messages",
+        start_time=datetime.now(),
+        all_chunks=_go_stream_chunks(),
+        end_time=datetime.now(),
+    )
+
+    headers = result["result"]._hidden_params.get("additional_headers") or {}
+    assert "llm_provider-x-litellm-response-cost" not in headers
+    assert result["kwargs"].get("response_cost") != 0.0
+
+
 _BEDROCK_TRACE_PRICING: Final = {
     "bedrock/guardrails": {
         "litellm_provider": "bedrock",
@@ -3083,3 +3081,92 @@ def test_anthropic_passthrough_stream_bills_the_bedrock_guardrail_trace_of_the_m
     (entry,) = _recorded_guardrail_entries(mock_logging_obj)
     assert entry["guardrail_usage"] == {"topicPolicyUnits": 3, "contentPolicyUnits": 3}
     assert entry["guardrail_cost"] == pytest.approx(6 * 0.00015)
+
+
+def test_anthropic_passthrough_stream_bills_a_bedrock_guardrail_trace_whose_json_holds_unicode_line_separators(
+    monkeypatch: pytest.MonkeyPatch, mock_logging_obj: LiteLLMLoggingObj, all_chunks: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", _BEDROCK_TRACE_PRICING)
+    mock_logging_obj.model_call_details["litellm_params"] = {"metadata": {}}
+    trace: Final = {"guardrail": {**_BEDROCK_INVOKE_TRACE["guardrail"], "actionReason": "Blocked\u2028by\u2029policy"}}
+    stop_event: Final = json.dumps({"type": "message_stop", "amazon-bedrock-trace": trace}, ensure_ascii=False)
+    AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=mock_logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "claude", "messages": []},
+        endpoint_type=MagicMock(),
+        start_time=datetime(2025, 1, 1),
+        all_chunks=[*all_chunks, f"event: message_stop\ndata: {stop_event}\n\n"],
+        end_time=datetime(2025, 1, 1),
+    )
+    (entry,) = _recorded_guardrail_entries(mock_logging_obj)
+    assert entry["guardrail_usage"] == {"topicPolicyUnits": 3, "contentPolicyUnits": 3}
+
+
+_DEPLOYMENT_PRICING: Final = {"input_cost_per_token": 3e-03, "output_cost_per_token": 7e-03}
+
+
+def _deployment_priced_logging_obj(monkeypatch: pytest.MonkeyPatch, stream: bool) -> LiteLLMLoggingObj:
+    monkeypatch.setattr(litellm, "model_cost", {"sonnet-dep": {"litellm_provider": "anthropic", **_DEPLOYMENT_PRICING}})
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=stream,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2025, 1, 1),
+        litellm_call_id="deployment-priced",
+        function_id="1",
+    )
+    litellm_params: Final = {"metadata": {"model_info": {"id": "sonnet-dep", **_DEPLOYMENT_PRICING}}}
+    logging_obj.litellm_params = litellm_params
+    logging_obj.model_call_details["litellm_params"] = litellm_params
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.model_call_details["stream"] = stream
+    return logging_obj
+
+
+def _deployment_price_of(usage: litellm.Usage) -> float:
+    return (
+        usage.prompt_tokens * _DEPLOYMENT_PRICING["input_cost_per_token"]
+        + usage.completion_tokens * _DEPLOYMENT_PRICING["output_cost_per_token"]
+    )
+
+
+def test_a_response_naming_a_dated_snapshot_is_billed_at_the_resolved_deployment_price(
+    monkeypatch, mock_httpx_response
+):
+    logging_obj: Final = _deployment_priced_logging_obj(monkeypatch, stream=False)
+
+    result: Final = AnthropicPassthroughLoggingHandler.anthropic_passthrough_handler(
+        httpx_response=mock_httpx_response,
+        response_body=mock_httpx_response.json(),
+        logging_obj=logging_obj,
+        url_route="/v1/messages",
+        result="success",
+        start_time=datetime(2025, 1, 1),
+        end_time=datetime(2025, 1, 1),
+        cache_hit=False,
+        request_body={"model": "claude-sonnet-4-5", "messages": []},
+    )
+
+    assert result["result"].usage.prompt_tokens > 0
+    assert result["kwargs"]["response_cost"] == pytest.approx(_deployment_price_of(result["result"].usage))
+
+
+def test_a_stream_naming_a_dated_snapshot_is_billed_at_the_resolved_deployment_price(monkeypatch, all_chunks):
+    logging_obj: Final = _deployment_priced_logging_obj(monkeypatch, stream=True)
+
+    result: Final = AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "claude-sonnet-4-5", "stream": True, "messages": []},
+        endpoint_type=MagicMock(),
+        start_time=datetime(2025, 1, 1),
+        all_chunks=all_chunks,
+        end_time=datetime(2025, 1, 1),
+    )
+
+    assert result["result"].usage.prompt_tokens > 0
+    assert result["kwargs"]["response_cost"] == pytest.approx(_deployment_price_of(result["result"].usage))

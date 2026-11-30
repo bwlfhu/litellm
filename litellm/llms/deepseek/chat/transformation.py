@@ -3,111 +3,70 @@ Translates from OpenAI's `/v1/chat/completions` to DeepSeek's `/v1/chat/completi
 """
 
 from collections.abc import Coroutine, Mapping, Sequence
-from copy import deepcopy
+from types import MappingProxyType
 from typing import Final, Literal, cast, overload
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     extract_search_results_text,
 )
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_dropped_reasoning
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
-from litellm.llms.deepseek.common_utils import deepseek_mapping, deepseek_sequence, warn_missing_reasoning_placeholders
-from litellm.router_protocol import DeepSeekMissingReasoning, get_deployment_protocol_context
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
-from litellm.utils import is_thinking_always_on, supports_reasoning, supports_vision
+from litellm.utils import supports_reasoning, supports_vision
 
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 
-_DEEPSEEK_INTERNAL_REASONING_FIELDS: Final = frozenset(
-    {
-        "provider_specific_fields",
-        "reasoning",
-        "reasoning_content",
-        "reasoning_items",
-        "signature",
-        "thought_signature",
-        "thinking",
-        "thinking_blocks",
-    }
-)
-_DEEPSEEK_TOOL_CALL_FIELDS: Final = ("id", "type")
-_DEEPSEEK_TOOL_FUNCTION_FIELDS: Final = ("name", "arguments")
-_DEEPSEEK_TOOL_MESSAGE_FIELDS: Final = frozenset(("tool_calls", "function_call"))
-_DEEPSEEK_REASONING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
+SUPPORTED_REASONING_EFFORTS: Final = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_NO_BUDGET_REASON: Final = "DeepSeek takes thinking only as enabled or disabled, with no budget."
 
 
-def _message_blocks(message: Mapping[str, object], field: str) -> Sequence[object]:
-    value: Final = message.get(field)
-    return deepseek_sequence(value)
-
-
-def _sanitize_deepseek_tool_call(raw_tool_call: object) -> object:
-    tool_call: Final = deepseek_mapping(raw_tool_call)
-    if tool_call is None:
-        return deepcopy(raw_tool_call)
-    function: Final = deepseek_mapping(tool_call.get("function"))
-    sanitized_function: Final = (
-        {key: deepcopy(function[key]) for key in _DEEPSEEK_TOOL_FUNCTION_FIELDS if key in function}
-        if function is not None
-        else None
-    )
-    tool_call_items: Final = tuple(
-        (key, deepcopy(tool_call[key])) for key in _DEEPSEEK_TOOL_CALL_FIELDS if key in tool_call
-    )
-    function_items: Final = (("function", sanitized_function),) if sanitized_function is not None else ()
-    return {key: value for key, value in (*tool_call_items, *function_items)}
-
-
-def _sanitize_deepseek_chat_message(message: Mapping[str, object]) -> Mapping[str, object]:
-    tool_calls: Final = message.get("tool_calls")
-    tool_values: Final = deepseek_sequence(tool_calls)
-    function_call: Final = deepseek_mapping(message.get("function_call"))
-    message_items: Final = tuple(
-        (key, deepcopy(value))
-        for key, value in message.items()
-        if key not in _DEEPSEEK_INTERNAL_REASONING_FIELDS and key not in _DEEPSEEK_TOOL_MESSAGE_FIELDS
-    )
-    sanitized_tool_calls: Final = (
-        [_sanitize_deepseek_tool_call(tool_call) for tool_call in tool_values] if isinstance(tool_calls, list) else None
-    )
-    tool_call_items: Final = (("tool_calls", sanitized_tool_calls),) if sanitized_tool_calls is not None else ()
-    sanitized_function_call: Final = (
-        {key: deepcopy(function_call[key]) for key in _DEEPSEEK_TOOL_FUNCTION_FIELDS if key in function_call}
-        if function_call is not None
-        else None
-    )
-    function_call_items: Final = (
-        (("function_call", sanitized_function_call),) if sanitized_function_call is not None else ()
-    )
-    return {key: value for key, value in (*message_items, *tool_call_items, *function_call_items)}
-
-
-def _without_replayed_thinking(content: object) -> object:
-    if not isinstance(content, list):
-        return content
-    sanitized: Final = [
-        block
-        for block in deepseek_sequence(content)
-        if (mapping := deepseek_mapping(block)) is None or mapping.get("type") not in _DEEPSEEK_REASONING_BLOCK_TYPES
-    ]
-    return sanitized or None
-
-
-def _as_all_message_values(message: Mapping[str, object]) -> AllMessageValues:
-    return cast(  # cast-ok: sanitation starts from a typed message and preserves its schema
-        AllMessageValues,
-        message,
+def _warn_on_dropped_budget(thinking: object, model: str) -> None:
+    fields: Final = as_str_mapping(thinking)
+    if fields is None or fields.get("type") != "enabled" or "budget_tokens" not in fields:
+        return
+    warn_dropped_reasoning(
+        "thinking.budget_tokens", fields["budget_tokens"], model, _NO_BUDGET_REASON, drop_params_gated=False
     )
 
 
-class _DeepSeekChatHistoryValidationError(litellm.BadRequestError):
-    pass
+def _thinking_type(thinking: object, reasoning_effort: object) -> str | None:
+    requested: Final = as_str_mapping(thinking)
+    requested_type: Final = None if requested is None else requested.get("type")
+    if isinstance(requested_type, str) and requested_type in ("enabled", "disabled"):
+        return requested_type
+    if reasoning_effort is None:
+        return None
+    return "disabled" if reasoning_effort == "none" else "enabled"
+
+
+def deepseek_reasoning_params(thinking: object, reasoning_effort: object) -> Mapping[str, object]:
+    """DeepSeek takes `{"type": "enabled"}` or `{"type": "disabled"}` with no budget_tokens. A thinking
+    param wins. Otherwise `reasoning_effort="none"` turns thinking off and any other effort turns it on,
+    and a supported effort is sent only while thinking is on.
+
+    Reference: https://api-docs.deepseek.com/guides/thinking_mode
+    """
+    thinking_type: Final = _thinking_type(thinking, reasoning_effort)
+    if thinking_type is None:
+        return MappingProxyType({})
+    if (
+        thinking_type == "enabled"
+        and isinstance(reasoning_effort, str)
+        and reasoning_effort in SUPPORTED_REASONING_EFFORTS
+    ):
+        return MappingProxyType({"thinking": {"type": thinking_type}, "reasoning_effort": reasoning_effort})
+    return MappingProxyType({"thinking": {"type": thinking_type}})
 
 
 class DeepSeekChatConfig(OpenAIGPTConfig):
+    def _flattens_content_lists(self) -> bool:
+        return True
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
         DeepSeek reasoner models support thinking parameter.
@@ -120,177 +79,57 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
         optional_params: dict,
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
+        optional_params = super().map_openai_params(
+            tool_params_without_hosted_mcp(non_default_params, model=model, route="deepseek", drop_params=drop_params),
+            optional_params,
+            model,
+            drop_params,
+        )
+        thinking_value: Final = optional_params.pop("thinking", None)
+        reasoning_effort: Final = optional_params.pop("reasoning_effort", None)
+        _warn_on_dropped_budget(OPAQUE_VALUE.validate_python(thinking_value), model)
+        return {**optional_params, **deepseek_reasoning_params(thinking_value, reasoning_effort)}
+
+    def _fill_reasoning_content(self, messages: list[AllMessageValues]) -> list[AllMessageValues]:
         """
-        Map OpenAI params to DeepSeek params.
+        DeepSeek thinking mode requires `reasoning_content` to be passed back on
+        every assistant message in multi-turn conversations. If it is missing,
+        the API returns:
+          "The reasoning_content in the thinking mode must be passed back to the API."
 
-        Handles `thinking` and `reasoning_effort` parameters for DeepSeek reasoner models.
-        DeepSeek supports `{"type": "enabled"}` and `{"type": "disabled"}` - no budget_tokens
-        like Anthropic. `reasoning_effort="none"` is the OpenAI-style way to ask for thinking
-        off, so it maps to `{"type": "disabled"}`; any other effort keeps thinking on.
-
-        Reference: https://api-docs.deepseek.com/guides/thinking_mode
+        For each assistant message that is missing `reasoning_content`:
+          1. Promote it from `provider_specific_fields["reasoning_content"]` if present
+             (LiteLLM stores provider-specific response fields there).
+          2. Otherwise inject a single space — the minimum value the API accepts.
         """
-        params_without_hosted_mcp: Final = tool_params_without_hosted_mcp(
-            non_default_params, model=model, route="deepseek", drop_params=drop_params
-        )
-        parent_input: Final = (
-            params_without_hosted_mcp
-            if params_without_hosted_mcp is non_default_params
-            else self._drop_unsupported_tools(non_default_params)
-        )
-        parent_params: Final = deepseek_mapping(
-            super().map_openai_params(
-                parent_input,
-                dict(optional_params),
-                model,
-                drop_params,
-            )
-        )
-        assert parent_params is not None
-        thinking_value: Final = deepseek_mapping(parent_params.get("thinking"))
-        reasoning_effort: Final = parent_params.get("reasoning_effort")
-        normalized_effort: Final = (
-            "low"
-            if reasoning_effort == "minimal"
-            else "high"
-            if reasoning_effort in ("medium", "xhigh")
-            else reasoning_effort
-        )
-        supported_thinking: Final = (
-            thinking_value.get("type")
-            if thinking_value is not None and thinking_value.get("type") in ("enabled", "disabled")
-            else "disabled"
-            if reasoning_effort == "none"
-            else "enabled"
-            if reasoning_effort is not None
-            else None
-        )
-        return {
-            **{key: value for key, value in parent_params.items() if key not in ("thinking", "reasoning_effort")},
-            **({"thinking": {"type": supported_thinking}} if supported_thinking is not None else {}),
-            **(
-                {"reasoning_effort": normalized_effort}
-                if supported_thinking != "disabled"
-                and supported_thinking is not None
-                and normalized_effort in ("low", "high", "max")
-                else {}
-            ),
-        }
-
-    @staticmethod
-    def _message_has_tool_history(message: Mapping[str, object]) -> bool:
-        if deepseek_sequence(message.get("tool_calls")) or deepseek_mapping(message.get("function_call")) is not None:
-            return True
-        return any(
-            block.get("type") in {"tool_use", "server_tool_use"}
-            for raw in _message_blocks(message, "content")
-            if (block := deepseek_mapping(raw)) is not None
-        )
-
-    @staticmethod
-    def _message_reasoning(message: Mapping[str, object]) -> tuple[str | None, bool]:
-        blocks: Final = tuple(
-            block
-            for raw in (*_message_blocks(message, "thinking_blocks"), *_message_blocks(message, "content"))
-            if (block := deepseek_mapping(raw)) is not None
-        )
-        has_redacted: Final = any(block.get("type") == "redacted_thinking" for block in blocks)
-        raw_reasoning: Final = message.get("reasoning_content")
-        if isinstance(raw_reasoning, str) and raw_reasoning.strip():
-            return raw_reasoning, has_redacted
-        provider_fields: Final = deepseek_mapping(message.get("provider_specific_fields"))
-        stored: Final = provider_fields.get("reasoning_content") if provider_fields is not None else None
-        if isinstance(stored, str) and stored.strip():
-            return stored, has_redacted
-        reasoning: Final = next(
-            (
-                text
-                for block in blocks
-                if block.get("type") == "thinking" and isinstance(text := block.get("thinking"), str) and text.strip()
-            ),
-            None,
-        )
-        return reasoning, has_redacted
-
-    def _fill_reasoning_content_message(
-        self,
-        message: AllMessageValues,
-        model: str,
-        missing_reasoning: DeepSeekMissingReasoning | None,
-        require_reasoning: bool,
-    ) -> AllMessageValues:
-        source_message: Final = _sanitize_deepseek_chat_message(message)
-        if source_message.get("role") != "assistant":
-            return _as_all_message_values(source_message)
-        reasoning, has_redacted_thinking = self._message_reasoning(message)
-        raw_content: Final = source_message.get("content")
-        sanitized_content: Final = _without_replayed_thinking(raw_content)
-        patched_items: Final = tuple(
-            (key, sanitized_content if key == "content" else value)
-            for key, value in source_message.items()
-            if key not in _DEEPSEEK_INTERNAL_REASONING_FIELDS
-        )
-        reasoning_items: Final = (
-            (("reasoning_content", reasoning),) if require_reasoning and reasoning is not None else ()
-        )
-        patched: Final = {key: value for key, value in (*patched_items, *reasoning_items)}
-        if not self._message_has_tool_history(patched):
-            has_visible_content: Final = (
-                bool(sanitized_content.strip())
-                if isinstance(sanitized_content, str)
-                else bool(sanitized_content)
-                if isinstance(sanitized_content, list)
-                else sanitized_content is not None
-            )
-            if has_redacted_thinking and reasoning is None and not has_visible_content:
-                raise _DeepSeekChatHistoryValidationError(
-                    message="DeepSeek chat history cannot replay redacted-only thinking",
-                    model=model,
-                    llm_provider="deepseek",
-                )
-            return _as_all_message_values(patched)
-        if has_redacted_thinking and require_reasoning and reasoning is None:
-            raise _DeepSeekChatHistoryValidationError(
-                message="DeepSeek chat tool history cannot replay redacted thinking",
-                model=model,
-                llm_provider="deepseek",
-            )
-        if reasoning is None and require_reasoning and missing_reasoning not in ("placeholder", "omit"):
-            raise _DeepSeekChatHistoryValidationError(
-                message="DeepSeek chat tool history requires non-empty reasoning_content",
-                model=model,
-                llm_provider="deepseek",
-            )
-        final_message: Final = (
-            {**patched, "reasoning_content": " "}
-            if reasoning is None and require_reasoning and missing_reasoning == "placeholder"
-            else patched
-        )
-        return _as_all_message_values(final_message)
-
-    def _fill_reasoning_content(
-        self,
-        messages: Sequence[AllMessageValues],
-        model: str,
-        litellm_params: Mapping[str, object],
-        require_reasoning: bool,
-    ) -> Sequence[AllMessageValues]:
-        protocol_context: Final = get_deployment_protocol_context(litellm_params)
-        missing_reasoning: Final = (
-            protocol_context.missing_reasoning if protocol_context is not None else None
-        ) or "placeholder"
-        transformed: Final = [
-            self._fill_reasoning_content_message(
-                message,
-                model=model,
-                missing_reasoning=missing_reasoning,
-                require_reasoning=require_reasoning,
-            )
-            for message in messages
-        ]
-        warn_missing_reasoning_placeholders(transformed)
-        return transformed
+        result: Final[list[AllMessageValues]] = []
+        for msg in messages:
+            if msg.get("role") == "assistant" and not msg.get("reasoning_content"):
+                patched = dict(cast(dict, msg))
+                provider_fields = patched.get("provider_specific_fields") or {}
+                stored = provider_fields.get("reasoning_content")
+                if stored:
+                    patched["reasoning_content"] = stored
+                    cleaned = dict(provider_fields)
+                    cleaned.pop("reasoning_content", None)
+                    patched["provider_specific_fields"] = cleaned
+                else:
+                    litellm.verbose_logger.warning(
+                        "DeepSeek thinking mode: assistant message is missing "
+                        "`reasoning_content` and none was saved in "
+                        "`provider_specific_fields`. A single-space placeholder "
+                        "is being injected to satisfy API validation, but the "
+                        "model will receive a blank reasoning chain for this turn, "
+                        "which may silently degrade multi-turn response quality. "
+                        "Preserve `reasoning_content` from the original assistant "
+                        "response when building multi-turn conversation history."
+                    )
+                    patched["reasoning_content"] = " "
+                result.append(cast(AllMessageValues, patched))
+            else:
+                result.append(msg)
+        return result
 
     @overload
     def _transform_messages(
@@ -393,58 +232,30 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
         """
         message_fields: Final = cast(Mapping[str, object], message)  # cast-ok: search_results is not on the TypedDicts
         search_text: Final = extract_search_results_text(message_fields.get("search_results"))
-        forwarded_content: Final = [*content, {"type": "text", "text": search_text}] if search_text else list(content)
+        if not search_text:
+            return message
+        forwarded_content: Final = [*content, {"type": "text", "text": search_text}]
         forwarded: Final = {
             **{key: value for key, value in message_fields.items() if key != "search_results"},
             "content": forwarded_content,
         }
         return cast(AllMessageValues, forwarded)  # cast-ok: TypedDict spread narrows to dict
 
-    def _thinking_mode_active(self, model: str, optional_params: Mapping[str, object]) -> bool:
+    def _thinking_mode_active(self, model: str, optional_params: dict) -> bool:
         """
-        Returns True when thinking mode is active for this request.
+        Returns True only when thinking mode is actually active for this request:
+          - model supports reasoning (capability check)
+          - user explicitly passed thinking={"type": "enabled"} (opt-in check)
         """
-        if not supports_reasoning(model=model, custom_llm_provider="deepseek"):
-            return False
         thinking: Final = optional_params.get("thinking")
-        if thinking is not None and not isinstance(thinking, Mapping):
-            return False
-        thinking_type: Final = message_field(thinking, "type") if isinstance(thinking, Mapping) else None
-        if thinking_type == "disabled":
-            return False
-        if thinking_type == "enabled":
-            return True
-        return model.rsplit("/", maxsplit=1)[-1].lower().startswith("deepseek-v4") or is_thinking_always_on(
-            model=model, custom_llm_provider="deepseek"
+        return (
+            supports_reasoning(model=model, custom_llm_provider="deepseek")
+            and isinstance(thinking, dict)
+            and thinking.get("type") == "enabled"
         )
 
     @staticmethod
-    def _normalize_tool_choice_for_thinking(
-        optional_params: Mapping[str, object], thinking_mode_active: bool
-    ) -> Mapping[str, object]:
-        if not thinking_mode_active:
-            return optional_params
-        tool_choice: Final = optional_params.get("tool_choice")
-        if tool_choice is None:
-            return optional_params
-        if tool_choice in ("auto", "none"):
-            return optional_params
-        mapped_choice: Final = deepseek_mapping(tool_choice)
-        if mapped_choice is not None:
-            choice_type: Final = mapped_choice.get("type")
-            if choice_type in ("auto", "none"):
-                return optional_params
-            if choice_type in ("required", "function", "tool", "any") or (
-                choice_type is None and ("name" in mapped_choice or "function" in mapped_choice)
-            ):
-                return {**optional_params, "tool_choice": "auto"}
-            return optional_params
-        if tool_choice == "required":
-            return {**optional_params, "tool_choice": "auto"}
-        return optional_params
-
-    @staticmethod
-    def _drop_unsupported_tools(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    def drop_unsupported_tools(optional_params: dict) -> dict:
         """
         DeepSeek's /chat/completions only accepts tools of type "function".
 
@@ -475,7 +286,7 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
             name: Final = function.get("name")
             return name if isinstance(name, str) else None
 
-        def _tool_choice_matches_function_tool(tool_choice: object, function_tool_names: frozenset[str]) -> bool:
+        def _tool_choice_matches_function_tool(tool_choice: object, function_tool_names: set[str]) -> bool:
             if not isinstance(tool_choice, dict):
                 return True
             if tool_choice.get("type") != "function":
@@ -503,15 +314,14 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
             dropped_types,
         )
 
-        cleaned: Final = {k: v for k, v in optional_params.items() if k != "tools"}
+        cleaned = {k: v for k, v in optional_params.items() if k != "tools"}
         if function_tools:
-            function_tool_names: Final = frozenset(filter(None, map(_get_function_tool_name, function_tools)))
-            selected_params: Final = (
-                cleaned
-                if _tool_choice_matches_function_tool(cleaned.get("tool_choice"), function_tool_names)
-                else {key: value for key, value in cleaned.items() if key != "tool_choice"}
-            )
-            return {**selected_params, "tools": function_tools}
+            function_tool_names: Final = {
+                name for tool in function_tools for name in (_get_function_tool_name(tool),) if name is not None
+            }
+            if not _tool_choice_matches_function_tool(cleaned.get("tool_choice"), function_tool_names):
+                cleaned = {k: v for k, v in cleaned.items() if k != "tool_choice"}
+            return {**cleaned, "tools": function_tools}
         return {k: v for k, v in cleaned.items() if k not in ("tool_choice", "parallel_tool_calls")}
 
     def transform_request(
@@ -526,25 +336,18 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
         Ensures `reasoning_content` is forwarded on assistant messages for
         multi-turn thinking-mode conversations (issue #28045).
 
-        DeepSeek V4 enables thinking by default. Other reasoning models still
-        require an explicit thinking parameter.
+        Only runs when thinking mode is actually active - guarded by both
+        supports_reasoning() (model capability) and optional_params["thinking"]
+        (user explicitly enabled it), preventing spurious injection on models
+        like deepseek-v3.2 that support thinking as opt-in but not always-on.
         """
-        supported_params: Final = self._drop_unsupported_tools(deepseek_mapping(optional_params) or {})
-        thinking_mode_active: Final = self._thinking_mode_active(model=model, optional_params=supported_params)
-        normalized_params: Final = self._normalize_tool_choice_for_thinking(
-            optional_params=supported_params,
-            thinking_mode_active=thinking_mode_active,
-        )
-        normalized_messages: Final = self._fill_reasoning_content(
-            messages,
-            model=model,
-            litellm_params=litellm_params,
-            require_reasoning=thinking_mode_active,
-        )
+        optional_params = self.drop_unsupported_tools(optional_params)
+        if self._thinking_mode_active(model=model, optional_params=optional_params):
+            messages = self._fill_reasoning_content(messages)
         return super().transform_request(
             model=model,
-            messages=list(normalized_messages),
-            optional_params=dict(normalized_params),
+            messages=messages,
+            optional_params=optional_params,
             litellm_params=litellm_params,
             headers=headers,
         )
@@ -561,22 +364,13 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
         Async equivalent of transform_request — applies the same reasoning_content
         fix for multi-turn thinking-mode conversations.
         """
-        supported_params: Final = self._drop_unsupported_tools(deepseek_mapping(optional_params) or {})
-        thinking_mode_active: Final = self._thinking_mode_active(model=model, optional_params=supported_params)
-        normalized_params: Final = self._normalize_tool_choice_for_thinking(
-            optional_params=supported_params,
-            thinking_mode_active=thinking_mode_active,
-        )
-        normalized_messages: Final = self._fill_reasoning_content(
-            messages,
-            model=model,
-            litellm_params=litellm_params,
-            require_reasoning=thinking_mode_active,
-        )
+        optional_params = self.drop_unsupported_tools(optional_params)
+        if self._thinking_mode_active(model=model, optional_params=optional_params):
+            messages = self._fill_reasoning_content(messages)
         return await super().async_transform_request(
             model=model,
-            messages=list(normalized_messages),
-            optional_params=dict(normalized_params),
+            messages=messages,
+            optional_params=optional_params,
             litellm_params=litellm_params,
             headers=headers,
         )
@@ -584,9 +378,9 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None
     ) -> tuple[str | None, str | None]:
-        resolved_api_base: Final = api_base or get_secret_str("DEEPSEEK_API_BASE") or "https://api.deepseek.com"
+        api_base = api_base or get_secret_str("DEEPSEEK_API_BASE") or "https://api.deepseek.com/beta"
         dynamic_api_key: Final = api_key or get_secret_str("DEEPSEEK_API_KEY")
-        return resolved_api_base, dynamic_api_key
+        return api_base, dynamic_api_key
 
     def get_complete_url(
         self,
@@ -600,9 +394,4 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
         """
         If api_base is not provided, use the default DeepSeek /chat/completions endpoint.
         """
-        clean_api_base: Final = (api_base or "https://api.deepseek.com/beta").rstrip("/")
-
-        if not clean_api_base.endswith("/chat/completions"):
-            return f"{clean_api_base}/chat/completions"
-
-        return clean_api_base
+        return ensure_api_route(api_base or "https://api.deepseek.com/beta", "chat/completions")

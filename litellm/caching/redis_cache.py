@@ -18,32 +18,25 @@ import json
 import logging
 import threading
 import time
-import uuid
-import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
-from itertools import count
 from types import FrameType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
 
 from pydantic import TypeAdapter
 
 import litellm
-from litellm._internal_context import current_service_caller
 from litellm._logging import print_verbose, verbose_logger
 from litellm.constants import (
     DEFAULT_REDIS_MAJOR_VERSION,
-    REDIS_CIRCUIT_BREAKER_ENABLED,
-    REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-    REDIS_CIRCUIT_BREAKER_RECOVERY_TIMEOUT,
-    REDIS_CIRCUIT_BREAKER_TIMEOUT_MIN_DURATION,
     REDIS_TIMEOUT_LOG_INTERVAL,
 )
-from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs
+from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs, has_attributes
 from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
+from litellm.redis.store_settings import RedisStoreSettings, breaker_settings
 from litellm.types.caching import (
     RedisPipelineIncrementOperation,
     RedisPipelineLpopOperation,
@@ -53,42 +46,6 @@ from litellm.types.services import ServiceTypes
 
 from .base_cache import BaseCache
 
-_SPEND_COUNTER_WRITE_LUA: Final = (
-    "if ARGV[8] == '1' and (redis.call('GET', KEYS[2]) or '') ~= ARGV[7] then return false end "
-    "local cur = redis.call('GET', KEYS[1]) "
-    "if ARGV[1] == 'refresh' and not cur then return false end "
-    "local previous_ttl = redis.call('PTTL', KEYS[1]) "
-    "local pending = string.sub(redis.call('GET', KEYS[2]) or '', -6) == ':reset' "
-    "if ARGV[1] == 'set' and ARGV[4] == '1' and cur then return false end "
-    "local replace = ARGV[1] == 'set' or "
-    "(ARGV[1] == 'max' and (not cur or tonumber(cur) < tonumber(ARGV[2]))) "
-    "if replace then redis.call('SET', KEYS[1], ARGV[2]) "
-    "elseif ARGV[1] == 'increment' then redis.call('INCRBYFLOAT', KEYS[1], ARGV[2]) end "
-    "if ARGV[1] == 'set' or not cur or redis.call('EXISTS', KEYS[2]) == 0 then "
-    "redis.call('SET', KEYS[2], ARGV[6]) end "
-    "if cur and pending and ARGV[1] ~= 'set' then "
-    "redis.call('PEXPIRE', KEYS[1], math.max(previous_ttl, 1)) "
-    "elseif tonumber(ARGV[3]) > 0 and (replace or "
-    "ARGV[1] == 'refresh' or (ARGV[1] == 'increment' and (ARGV[5] == '1' or redis.call('PTTL', KEYS[1]) == -1))) then "
-    "redis.call('EXPIRE', KEYS[1], ARGV[3]) end "
-    "local remaining = redis.call('PTTL', KEYS[1]) "
-    "if remaining >= 0 then redis.call('PEXPIRE', KEYS[2], remaining) "
-    "else redis.call('PERSIST', KEYS[2]) end "
-    "return redis.call('GET', KEYS[1])"
-)
-
-_SPEND_COUNTER_MARK_PENDING_LUA: Final = (
-    "local function mark_pending(new_generation) "
-    "if redis.call('EXISTS', KEYS[1]) == 0 then return false end "
-    "local generation = redis.call('GET', KEYS[2]) or new_generation "
-    "if string.sub(generation, -6) ~= ':reset' then generation = generation .. ':reset' end "
-    "redis.call('SET', KEYS[2], generation) "
-    "local remaining = redis.call('PTTL', KEYS[1]) "
-    "if remaining < 0 or remaining > 60000 then "
-    "remaining = 60000 redis.call('PEXPIRE', KEYS[1], remaining) end "
-    "redis.call('PEXPIRE', KEYS[2], remaining) return generation end "
-)
-
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
     from redis.asyncio import Redis, RedisCluster
@@ -96,6 +53,7 @@ if TYPE_CHECKING:
     from redis.asyncio.cluster import ClusterPipeline
 
     from litellm._service_logger import ServiceLogging
+    from litellm.rust_bridge._native import NativeAdmission, NativeRedisBreaker
 
     pipeline = Pipeline
     cluster_pipeline = ClusterPipeline
@@ -134,10 +92,25 @@ class _AsyncRedisCommands(Protocol):
     def eval(self, script: str, numkeys: int, *keys_and_args: str | bytes | float) -> Awaitable[object]: ...
 
 
+class _AsyncLuaScript(Protocol):
+    def __call__(
+        self, keys: Sequence[str], args: Sequence[str | bytes | int | float], client: object
+    ) -> Awaitable[object]: ...
+
+
+class _SupportsRegisterScript(Protocol):
+    def register_script(self, script: str, /) -> _AsyncLuaScript: ...
+
+
+class _SupportsScriptLoad(Protocol):
+    def script_load(self, script: str, /) -> object: ...
+
+    def evalsha(self, sha: object, numkeys: int, /, *keys_and_args: str | bytes | float) -> Awaitable[object]: ...
+
+
 _GENERIC_CALLER_MODULES: Final = frozenset(
     {
         __name__,
-        "litellm.caching.redis_batch",
         "litellm.caching.dual_cache",
         "litellm.caching.caching",
         "litellm.rust_bridge.execution",
@@ -150,8 +123,6 @@ _GENERIC_CALLER_FRAME_NAMES: Final = frozenset(
         "wrapper",
         "_run_under_circuit_breaker",
         "_run_under_circuit_breaker_sync",
-        "run_alone",
-        "_settle_alone",
         "get_cache",
         "set_cache",
         "async_get_cache",
@@ -209,11 +180,9 @@ def _get_call_stack_info(num_frames: int = 2) -> str:
     Get the function names of the nearest meaningful callers of the cache method.
 
     Frames that merely forward the call (this module's circuit-breaker guards, the
-    cache facades, the batch pipeline's retry path, generic cache verbs) are
-    skipped, and the walk stops at the event loop, so the chain names the litellm
-    code that wanted the call. When nothing but forwarding frames is found (the call
-    runs in a task of its own, like a batch op retried on the flush) the chain the
-    declaring code threaded through ``service_caller`` is reported, else ``unknown``.
+    cache facades, generic cache verbs) are skipped, and the walk stops at the event
+    loop, so the chain names the litellm code that wanted the call, or ``unknown``
+    when nothing but forwarding frames is found.
 
     Args:
         num_frames: Number of previous frames to include (default: 2)
@@ -244,147 +213,9 @@ def _get_call_stack_info(num_frames: int = 2) -> str:
         )
         function_names: Final = leading_names + further_names
 
-        if function_names:
-            return " <- ".join(function_names)
-        return current_service_caller() or "unknown"
+        return " <- ".join(function_names) if function_names else "unknown"
     except Exception:
         return "unknown"
-
-
-class RedisCircuitBreaker:
-    """
-    Tracks Redis health for a RedisCache instance.
-
-    States:
-      CLOSED    - normal, Redis is called
-      OPEN      - Redis is down, raise immediately (no network call)
-      HALF_OPEN - recovery probe: allow one request through
-
-    Transitions:
-      CLOSED    -> OPEN      after failure_threshold consecutive hard connectivity
-                             failures, or after an unbroken run of timeout failures
-                             (no success or hard failure in between) that reaches
-                             failure_threshold and spans timeout_min_duration seconds
-      OPEN      -> HALF_OPEN after recovery_timeout seconds
-      HALF_OPEN -> CLOSED    on success
-      HALF_OPEN -> OPEN      on failure (resets timer)
-
-    Timeouts are accounted separately from hard connectivity failures because the async
-    Redis timeout includes time waiting for the worker event loop to resume: one loop
-    stall makes every in-flight operation time out together, which satisfies a purely
-    consecutive threshold instantly even though Redis is healthy. Requiring a
-    timeout-only streak to also span timeout_min_duration filters such bursts while a
-    real outage that surfaces as timeouts still opens the breaker after that duration.
-    """
-
-    CLOSED = "closed"
-    OPEN = "open"
-    HALF_OPEN = "half_open"
-
-    def __init__(
-        self,
-        failure_threshold: int,
-        recovery_timeout: int,
-        enabled: bool = True,
-        timeout_min_duration: float = REDIS_CIRCUIT_BREAKER_TIMEOUT_MIN_DURATION,
-        service_logger: "ServiceLogging | None" = None,
-    ) -> None:
-        self._service_logger = service_logger
-        self.failure_threshold = failure_threshold
-        self.recovery_timeout = recovery_timeout
-        self.enabled = enabled
-        self.timeout_min_duration = timeout_min_duration
-        self._failure_count = 0
-        self._hard_failure_count = 0
-        self._timeout_count = 0
-        self._timeout_streak_started_at: float | None = None
-        self._opened_at: float | None = None
-        self._state = self.CLOSED
-        self._generation = 0
-        _LIVE_BREAKERS.add(self)
-        self._report(transitions_to=None, failure_class=None)
-
-    @property
-    def state(self) -> str:
-        return self._state
-
-    @property
-    def generation(self) -> int:
-        """Counts state transitions, so a call can tell whether the breaker moved while it ran."""
-        return self._generation
-
-    def is_open(self) -> bool:
-        """Returns True if Redis calls should be skipped."""
-        if not self.enabled:
-            return False
-        if self._state == self.HALF_OPEN:
-            # Probe already in flight — fast-fail all concurrent requests.
-            # Only the one call that caused the OPEN→HALF_OPEN transition
-            # (which returned False) is the designated probe.
-            return True
-        if self._state == self.OPEN:
-            if time.time() - (self._opened_at or 0) > self.recovery_timeout:
-                self._set_state(self.HALF_OPEN)
-                return False  # this caller is the designated probe
-            return True
-        return False
-
-    def _should_open(self, now: float) -> bool:
-        if self._state == self.HALF_OPEN:
-            return True
-        if self._hard_failure_count >= self.failure_threshold:
-            return True
-        if self._timeout_count < self.failure_threshold:
-            return False
-        return now - (self._timeout_streak_started_at or now) >= self.timeout_min_duration
-
-    def record_failure(self, is_timeout: bool = False) -> None:
-        if not self.enabled:
-            return
-        now: Final = time.time()
-        self._failure_count += 1
-        if is_timeout:
-            self._timeout_count += 1
-            if self._timeout_streak_started_at is None:
-                self._timeout_streak_started_at = now
-        else:
-            self._hard_failure_count += 1
-            self._timeout_count = 0
-            self._timeout_streak_started_at = None
-        self._opened_at = now
-        self._report(transitions_to=None, failure_class="timeout" if is_timeout else "connectivity")
-        if self._should_open(now):
-            if self._state != self.OPEN:
-                verbose_logger.warning(
-                    "Redis circuit breaker OPENED after %d consecutive failures"
-                    " (%d hard connectivity) — fast-failing Redis calls for %ds",
-                    self._failure_count,
-                    self._hard_failure_count,
-                    self.recovery_timeout,
-                )
-            self._set_state(self.OPEN)
-
-    def record_success(self) -> None:
-        if not self.enabled or self._state == self.OPEN:
-            return
-        if self._state == self.HALF_OPEN:
-            verbose_logger.info("Redis circuit breaker CLOSED — Redis recovered")
-        self._failure_count = 0
-        self._hard_failure_count = 0
-        self._timeout_count = 0
-        self._timeout_streak_started_at = None
-        self._set_state(self.CLOSED)
-
-    def _set_state(self, state: str) -> None:
-        if state == self._state:
-            return
-        self._state = state
-        self._generation += 1
-        self._report(transitions_to=state, failure_class=None)
-
-    def _report(self, transitions_to: str | None, failure_class: str | None) -> None:
-        if self._service_logger is not None:
-            self._service_logger.redis_breaker_hook(transitions_to=transitions_to, failure_class=failure_class)
 
 
 _RedisCallResult = TypeVar("_RedisCallResult")
@@ -491,7 +322,22 @@ def is_redis_timeout_failure(exc: BaseException) -> bool:
     return any(isinstance(link, timeout_types) for link in _explicit_causes(exc))
 
 
-def _record_swallowed_redis_failure(breaker: RedisCircuitBreaker, exc: BaseException) -> None:
+@dataclass(frozen=True, slots=True)
+class RedisHealth:
+    """The breaker a ``RedisCache`` shares with every other cache and native client on its Redis."""
+
+    breaker: "NativeRedisBreaker"
+    service_logger: "ServiceLogging"
+
+    def failed(self, settles: "NativeRedisBreaker | NativeAdmission", exc: BaseException) -> None:
+        timeout: Final = is_redis_timeout_failure(exc)
+        settles.failed(timeout)
+        self.service_logger.redis_breaker_hook(
+            transitions_to=None, failure_class="timeout" if timeout else "connectivity"
+        )
+
+
+def _record_swallowed_redis_failure(health: RedisHealth | None, exc: BaseException) -> None:
     """Record a Redis failure that the calling method is about to swallow.
 
     The marker is a ContextVar rather than a counter on the breaker because breakers are
@@ -500,25 +346,26 @@ def _record_swallowed_redis_failure(breaker: RedisCircuitBreaker, exc: BaseExcep
     failure would be discarded and a Redis that is answering would still be evicted.
     asyncio gives each task its own copy of the context, so this is per-call.
     """
-    if not _is_redis_health_failure(exc):
+    if health is None or not _is_redis_health_failure(exc):
         return
-    breaker.record_failure(is_timeout=is_redis_timeout_failure(exc))
+    health.failed(health.breaker, exc)
     _swallowed_redis_failures.set(_swallowed_redis_failures.get() + 1)
 
 
-_LIVE_BREAKERS: Final[weakref.WeakSet[RedisCircuitBreaker]] = weakref.WeakSet()
-
-
 def redis_breaker_state_counts() -> Mapping[str, int]:
-    """How many live Redis circuit breakers sit in each state, for the Prometheus services logger."""
-    return MappingProxyType(dict(Counter(breaker.state for breaker in _LIVE_BREAKERS)))
+    """How many live Redis circuit breakers sit in each state, for the Prometheus services logger.
+
+    Each Redis has one breaker, which every ``RedisCache`` and native client on it shares."""
+    from litellm.rust_bridge._native import native_redis_breaker_states
+
+    return MappingProxyType(dict(Counter(native_redis_breaker_states())))
 
 
 class RedisCircuitBreakerOpenError(Exception):
     pass
 
 
-class _RedisTimeoutLogThrottle:
+class RedisTimeoutLogThrottle:
     """Admits one Redis timeout log line per interval and counts the timeouts it suppressed in between."""
 
     def __init__(self, interval: float, clock: Callable[[], float] = time.monotonic) -> None:
@@ -541,7 +388,7 @@ class _RedisTimeoutLogThrottle:
             return suppressed
 
 
-_redis_timeout_log_throttle: Final = _RedisTimeoutLogThrottle(REDIS_TIMEOUT_LOG_INTERVAL)
+redis_timeout_log_throttle: Final = RedisTimeoutLogThrottle(REDIS_TIMEOUT_LOG_INTERVAL)
 
 
 def log_redis_failure(
@@ -554,7 +401,7 @@ def log_redis_failure(
     if not is_redis_timeout_failure(exc):
         logger.log(level, "%s: %s", message, exc, exc_info=exc_info, stacklevel=2)
         return
-    suppressed: Final = _redis_timeout_log_throttle.admit()
+    suppressed: Final = redis_timeout_log_throttle.admit()
     if suppressed is None:
         logger.debug("%s: %s", message, exc, stacklevel=2)
         return
@@ -574,35 +421,60 @@ def log_redis_failure(
 
 @dataclass(frozen=True, slots=True)
 class _BreakerAdmission:
+    admission: "NativeAdmission"
     swallowed_before: int
-    generation: int
 
 
-def _enter_circuit_breaker(breaker: RedisCircuitBreaker, name: str) -> _BreakerAdmission:
-    """Reject the call if the breaker is open, else record what its success may later prove."""
-    if breaker.is_open():
+def _enter_circuit_breaker(health: RedisHealth | None, name: str) -> _BreakerAdmission | None:
+    """Reject the call if the breaker is open, else hold the admission its outcome settles."""
+    if health is None:
+        return None
+    admission: Final = health.breaker.admit()
+    if admission is None:
         raise RedisCircuitBreakerOpenError(f"Redis circuit breaker is open — skipping {name}")
-    return _BreakerAdmission(swallowed_before=_swallowed_redis_failures.get(), generation=breaker.generation)
+    return _BreakerAdmission(admission=admission, swallowed_before=_swallowed_redis_failures.get())
 
 
-def _exit_circuit_breaker(breaker: RedisCircuitBreaker, admission: _BreakerAdmission) -> None:
-    """Record success only when nothing failed while the call ran and the breaker has not moved since.
+@functools.lru_cache(maxsize=1)
+def _redis_reply_error_types() -> tuple[type[Exception], type[Exception]]:
+    from redis.exceptions import ReadOnlyError, ResponseError
+
+    return ResponseError, ReadOnlyError
+
+
+def _is_redis_reply(exc: BaseException) -> bool:
+    """A reply that proves Redis answers. A replica refusing a write is the old primary mid-failover, so it does not."""
+    try:
+        reply, failover = _redis_reply_error_types()
+    except ImportError:
+        return False
+    return isinstance(exc, reply) and not isinstance(exc, failover)
+
+
+def _fail_circuit_breaker(health: RedisHealth | None, admission: _BreakerAdmission | None, exc: BaseException) -> None:
+    if health is None or admission is None:
+        return
+    if _is_redis_health_failure(exc):
+        health.failed(admission.admission, exc)
+        return
+    if _is_redis_reply(exc):
+        _exit_circuit_breaker(admission)
+
+
+def _exit_circuit_breaker(admission: _BreakerAdmission | None) -> None:
+    """Record success only when nothing failed while the call ran.
 
     Several Redis methods catch their own connection errors and return a default, so a
-    method that returned is not on its own proof of a healthy Redis. A success also vouches
-    only for the breaker state that admitted the call: a call admitted before the breaker
-    opened, or a probe admitted before a later failure reopened it, finishes knowing nothing
-    about whether Redis has recovered since, so only the current probe may close the breaker.
+    method that returned is not on its own proof of a healthy Redis. The admission itself
+    ignores a success once the breaker has moved since it admitted the call.
     """
-    if _swallowed_redis_failures.get() != admission.swallowed_before:
+    if admission is None or _swallowed_redis_failures.get() != admission.swallowed_before:
         return
-    if breaker.generation != admission.generation:
-        return
-    breaker.record_success()
+    admission.admission.succeeded()
 
 
 async def _run_under_circuit_breaker(
-    breaker: RedisCircuitBreaker,
+    health: RedisHealth | None,
     name: str,
     call: Callable[[], Awaitable[_RedisCallResult]],
 ) -> _RedisCallResult:
@@ -611,31 +483,29 @@ async def _run_under_circuit_breaker(
     Shared by the method decorator and the Lua script executor so both feed the same
     health signal.
     """
-    admission: Final = _enter_circuit_breaker(breaker, name)
+    admission: Final = _enter_circuit_breaker(health, name)
     try:
         result: Final = await call()
     except Exception as e:
-        if _is_redis_health_failure(e):
-            breaker.record_failure(is_timeout=is_redis_timeout_failure(e))
+        _fail_circuit_breaker(health, admission, e)
         raise
-    _exit_circuit_breaker(breaker, admission)
+    _exit_circuit_breaker(admission)
     return result
 
 
 def _run_under_circuit_breaker_sync(
-    breaker: RedisCircuitBreaker,
+    health: RedisHealth | None,
     name: str,
     call: Callable[[], _RedisCallResult],
 ) -> _RedisCallResult:
     """Run one blocking Redis call under a circuit breaker, feeding the same health signal as the async path."""
-    admission: Final = _enter_circuit_breaker(breaker, name)
+    admission: Final = _enter_circuit_breaker(health, name)
     try:
         result: Final = call()
     except Exception as e:
-        if _is_redis_health_failure(e):
-            breaker.record_failure(is_timeout=is_redis_timeout_failure(e))
+        _fail_circuit_breaker(health, admission, e)
         raise
-    _exit_circuit_breaker(breaker, admission)
+    _exit_circuit_breaker(admission)
     return result
 
 
@@ -658,7 +528,7 @@ def _redis_circuit_breaker_guard(method):
             return await method(self, *args, **kwargs)
 
         return await _run_under_circuit_breaker(
-            self._circuit_breaker,  # pyright: ignore[reportPrivateUsage]  # the guard is RedisCache's own decorator
+            self._health,  # pyright: ignore[reportPrivateUsage]  # the guard is RedisCache's own decorator
             wrapper.__name__,
             lambda: self._admit_async_call(guarded),  # pyright: ignore[reportPrivateUsage]  # same decorator
         )
@@ -669,13 +539,15 @@ def _redis_circuit_breaker_guard(method):
 def _redis_circuit_breaker_guard_sync(method: Callable[..., _RedisCallResult]) -> Callable[..., _RedisCallResult]:
     return functools.wraps(method)(
         lambda self, *args, **kwargs: _run_under_circuit_breaker_sync(
-            self._circuit_breaker, method.__name__, lambda: method(self, *args, **kwargs)
+            self._health, method.__name__, lambda: method(self, *args, **kwargs)
         )
     )
 
 
 class RedisCache(BaseCache):
     # if users don't provider one, use the default litellm cache
+
+    store_settings: RedisStoreSettings | None = None
 
     def __init__(
         self,
@@ -690,7 +562,7 @@ class RedisCache(BaseCache):
     ):
         from litellm._service_logger import ServiceLogging
 
-        from .._redis import get_redis_client, get_redis_connection_pool
+        from .._redis import get_redis_client, get_redis_connection_pool, merge_redis_kwargs
 
         redis_kwargs: Final = {}
         if host is not None:
@@ -730,12 +602,17 @@ class RedisCache(BaseCache):
         except Exception:
             pass
 
-        self._circuit_breaker = RedisCircuitBreaker(
-            failure_threshold=REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            recovery_timeout=REDIS_CIRCUIT_BREAKER_RECOVERY_TIMEOUT,
-            enabled=REDIS_CIRCUIT_BREAKER_ENABLED,
-            service_logger=self.service_logger_obj,
+        from litellm.rust_bridge._native import NativeRedisBreaker
+
+        store_kwargs: Final = MappingProxyType(merge_redis_kwargs(redis_kwargs))
+        breaker_config: Final = breaker_settings()
+        self._health: Final = (
+            None
+            if breaker_config is None
+            else RedisHealth(NativeRedisBreaker.shared(store_kwargs, breaker_config), self.service_logger_obj)
         )
+        if self._health is not None:
+            self._health.service_logger.redis_breaker_hook(transitions_to=None, failure_class=None)
 
         self._setup_health_pings()
 
@@ -743,6 +620,12 @@ class RedisCache(BaseCache):
             super().__init__(default_ttl=int(litellm.default_redis_ttl))
         else:
             super().__init__()  # defaults to 60s
+        self.store_settings = RedisStoreSettings(
+            redis_kwargs=store_kwargs,
+            namespace=namespace,
+            default_ttl=self.default_ttl,
+            breaker=breaker_config,
+        )
 
     def _admit_async_call(self, call: Callable[[], Awaitable[_RedisCallResult]]) -> Awaitable[_RedisCallResult]:
         return call()
@@ -865,6 +748,9 @@ class RedisCache(BaseCache):
         return pubsub_client  # pyright: ignore[reportUnknownVariableType]  # redis generics
 
     def _async_commands(self) -> _AsyncRedisCommands:
+        return self.init_async_client()
+
+    def _async_client_object(self) -> object:
         return self.init_async_client()
 
     def check_and_fix_namespace(self, key: str) -> str:
@@ -1127,9 +1013,7 @@ class RedisCache(BaseCache):
                     litellm.in_memory_llm_clients_cache.set_cache(key=script_cache_key, value=executor)
                 return await executor(keys=keys, args=args, client=client)
 
-            return await _run_under_circuit_breaker(
-                self._circuit_breaker, "run_script", lambda: self._admit_async_call(execute)
-            )
+            return await _run_under_circuit_breaker(self._health, "run_script", lambda: self._admit_async_call(execute))
 
         return run_script
 
@@ -1140,8 +1024,8 @@ class RedisCache(BaseCache):
         Kept separate from async_register_script so each loop caches its own
         executor; see that method for why the binding must be per loop.
         """
-        _redis_client: Final[Any] = self.init_async_client()
-        if hasattr(_redis_client, "register_script"):
+        _redis_client: Final = self._async_client_object()
+        if has_attributes(_redis_client, _SupportsRegisterScript, "register_script"):
             registered_script: Final = _redis_client.register_script(script)
 
             async def standalone_executor(
@@ -1154,7 +1038,7 @@ class RedisCache(BaseCache):
 
             return standalone_executor
 
-        if hasattr(_redis_client, "script_load"):
+        if has_attributes(_redis_client, _SupportsScriptLoad, "script_load"):
             script_sha: Final = _redis_client.script_load(script)
 
             async def cluster_executor(
@@ -1211,11 +1095,11 @@ class RedisCache(BaseCache):
         try:
             if not hasattr(_redis_client, "set"):
                 raise Exception("Redis client cannot set cache. Attribute not found.")
-            result: Final = (
-                await self._async_write_spend_counter(key=key, value=float(value), operation="set", ttl=ttl, nx=nx)
-                is not None
-                if self.is_key_spend_counter(key)
-                else await _redis_client.set(name=key, value=json.dumps(value), nx=nx, ex=ttl)
+            result: Final = await _redis_client.set(
+                name=key,
+                value=json.dumps(value),
+                nx=nx,
+                ex=ttl,
             )
             print_verbose("Successfully Set ASYNC Redis Cache: key: %s\nValue %s\nttl=%s", key, value, ttl)
             end_time = time.time()
@@ -1250,7 +1134,7 @@ class RedisCache(BaseCache):
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Redis Caching: async set() - Got exception from REDIS", e
             )
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
 
     async def _pipeline_helper(
         self,
@@ -1266,16 +1150,6 @@ class RedisCache(BaseCache):
         for cache_key, cache_value in cache_list:
             cache_key = self.check_and_fix_namespace(key=cache_key)
             print_verbose("Set ASYNC Redis Cache PIPELINE: key: %s\nValue %s\nttl=%s", cache_key, cache_value, ttl)
-            if self.is_key_spend_counter(cache_key):
-                pipe.eval(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # RedisCluster stubs omit queued EVAL
-                    *self.spend_counter_write_command(
-                        cache_key,
-                        float(str(cache_value)),
-                        "set",
-                        None if ttl is None else int(ttl),
-                    )
-                )
-                continue
             json_cache_value = json.dumps(cache_value)
             # Set the value with a TTL if it's provided.
             _td: timedelta | None = None
@@ -1354,7 +1228,7 @@ class RedisCache(BaseCache):
                 "LiteLLM Redis Caching: async set_cache_pipeline() - Got exception from REDIS",
                 e,
             )
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
 
     @_redis_circuit_breaker_guard
     async def async_set_cache_pipeline_with_ttls(self, cache_list: Sequence[tuple[str, object, float | None]]) -> None:
@@ -1369,16 +1243,6 @@ class RedisCache(BaseCache):
         try:
             async with self.init_async_client().pipeline(transaction=False) as pipe:
                 for cache_key, json_cache_value, ttl in commands:
-                    if self.is_key_spend_counter(cache_key):
-                        pipe.eval(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # RedisCluster stubs omit queued EVAL
-                            *self.spend_counter_write_command(
-                                cache_key,
-                                float(json_cache_value),
-                                "set",
-                                None if ttl is None else int(ttl),
-                            )
-                        )
-                        continue
                     pipe.set(name=cache_key, value=json_cache_value, ex=None if ttl is None else timedelta(seconds=ttl))
                 await pipe.execute()
             asyncio.create_task(
@@ -1409,7 +1273,7 @@ class RedisCache(BaseCache):
                 "LiteLLM Redis Caching: async_set_cache_pipeline_with_ttls() - Got exception from REDIS",
                 e,
             )
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
 
     async def _set_cache_sadd_helper(
         self,
@@ -1496,7 +1360,7 @@ class RedisCache(BaseCache):
                 "LiteLLM Redis Caching: async set_cache_sadd() - Got exception from REDIS",
                 e,
             )
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
 
     @_redis_circuit_breaker_guard
     async def batch_cache_write(self, key, value, **kwargs):
@@ -1542,14 +1406,8 @@ class RedisCache(BaseCache):
         _used_ttl: Final = self.get_ttl(ttl=ttl)
         key = self.check_and_fix_namespace(key=key)
         try:
-            result: Final = (
-                await self._async_write_spend_counter(
-                    key=key, value=value, operation="increment", ttl=_used_ttl, refresh_ttl=refresh_ttl
-                )
-                if self.is_key_spend_counter(key)
-                else await self._incrbyfloat_with_ttl(
-                    _redis_client, key=key, value=value, ttl=_used_ttl, refresh_ttl=refresh_ttl
-                )
+            result: Final = await self._incrbyfloat_with_ttl(
+                _redis_client, key=key, value=value, ttl=_used_ttl, refresh_ttl=refresh_ttl
             )
 
             ## LOGGING ##
@@ -1567,7 +1425,6 @@ class RedisCache(BaseCache):
                     parent_otel_span=parent_otel_span,
                 )
             )
-            assert result is not None
             return result
         except Exception as e:
             ## LOGGING ##
@@ -1599,7 +1456,6 @@ class RedisCache(BaseCache):
         key: str,
         value: float,
         ttl: int | None = None,
-        expected_generation: str | None = None,
     ) -> float | None:
         """Atomically set ``key`` to ``value`` only when ``value`` is greater
         than the stored value (or the key is unset), refreshing the TTL.
@@ -1613,10 +1469,6 @@ class RedisCache(BaseCache):
         _redis_client: Final = self.init_async_client()
         _used_ttl: Final = self.get_ttl(ttl=ttl)
         key = self.check_and_fix_namespace(key=key)
-        if self.is_key_spend_counter(key):
-            return await self._async_write_spend_counter(
-                key=key, value=value, operation="max", ttl=_used_ttl, expected_generation=expected_generation
-            )
         lua: Final = (
             "local cur = redis.call('GET', KEYS[1]) "
             "if cur == false or tonumber(cur) < tonumber(ARGV[1]) then "
@@ -1625,7 +1477,7 @@ class RedisCache(BaseCache):
             "return ARGV[1] end "
             "return cur"
         )
-        result = cast(  # cast-ok: redis-py eval has no precise result type
+        result = cast(
             "str | bytes | int | float | None",
             await _redis_client.eval(lua, 1, key, str(value), str(int(_used_ttl or 0))),
         )
@@ -1683,133 +1535,6 @@ class RedisCache(BaseCache):
         )
         return total
 
-    def is_key_spend_counter(self, key: str) -> bool:
-        return key.startswith(self.check_and_fix_namespace(key="spend:key:"))
-
-    @staticmethod
-    @functools.lru_cache(maxsize=4096)
-    def spend_counter_generation_key(key: str) -> str:
-        from redis.crc import key_slot
-
-        marker: Final = f"{key}:generation:{{{key}}}"
-        slot: Final = key_slot(key.encode())
-        if key_slot(marker.encode()) == slot:
-            return marker
-        # Empty hash tags make Redis hash the entire key, including any appended tag.
-        return next(
-            candidate
-            for candidate in (f"{key}:generation:{suffix}" for suffix in count())
-            if key_slot(candidate.encode()) == slot
-        )
-
-    def spend_counter_write_command(
-        self,
-        key: str,
-        value: float,
-        operation: Literal["set", "increment", "max", "refresh"],
-        ttl: int | None,
-        nx: bool = False,
-        refresh_ttl: bool = False,
-        expected_generation: str | None = None,
-    ) -> tuple[str, int, str, str, str, str, str, str, str, str, str, str]:
-        return (
-            _SPEND_COUNTER_WRITE_LUA,
-            2,
-            key,
-            self.spend_counter_generation_key(key),
-            operation,
-            str(value),
-            str(int(ttl or 0)),
-            "1" if nx else "0",
-            "1" if refresh_ttl else "0",
-            str(uuid.uuid4()),
-            expected_generation or "",
-            "1" if expected_generation is not None else "0",
-        )
-
-    async def _async_write_spend_counter(
-        self,
-        key: str,
-        value: float,
-        operation: Literal["set", "increment", "max", "refresh"],
-        ttl: int | None,
-        nx: bool = False,
-        refresh_ttl: bool = False,
-        expected_generation: str | None = None,
-    ) -> float | None:
-        client: Final = self._async_commands()
-        result: Final = cast(  # cast-ok: Redis eval returns the Lua scalar or nil
-            "str | bytes | None",
-            await client.eval(
-                *self.spend_counter_write_command(
-                    key,
-                    value,
-                    operation,
-                    ttl,
-                    nx,
-                    refresh_ttl,
-                    expected_generation,
-                )
-            ),
-        )
-        return float(result) if result is not None else None
-
-    @_redis_circuit_breaker_guard
-    async def async_get_spend_counter_generation(self, key: str, prepare_reset: bool = True) -> str | None:
-        """Snapshot a reset generation and bound its lifetime while DB work is pending."""
-        client: Final = self._async_commands()
-        namespaced_key: Final = self.check_and_fix_namespace(key=key)
-        lua: Final = (
-            _SPEND_COUNTER_MARK_PENDING_LUA + "return mark_pending(ARGV[1])"
-            if prepare_reset
-            else "if redis.call('EXISTS', KEYS[1]) == 0 then return false end return redis.call('GET', KEYS[2])"
-        )
-        result: Final = cast(  # cast-ok: Redis eval returns the Lua scalar or nil
-            "str | bytes | None",
-            await client.eval(
-                lua, 2, namespaced_key, self.spend_counter_generation_key(namespaced_key), str(uuid.uuid4())
-            ),
-        )
-        return result.decode() if isinstance(result, bytes) else result
-
-    @_redis_circuit_breaker_guard
-    async def async_subtract_floor_zero(
-        self,
-        key: str,
-        value: float,
-        expected_generation: str,
-        ttl: int | None = None,
-    ) -> float | None:
-        _redis_client: Final = self._async_commands()
-        _used_ttl: Final = self.get_ttl(ttl=ttl)
-        namespaced_key: Final = self.check_and_fix_namespace(key=key)
-        lua: Final = _SPEND_COUNTER_MARK_PENDING_LUA + (
-            "if redis.call('GET', KEYS[2]) ~= ARGV[3] then mark_pending(ARGV[4]) return false end "
-            "local cur = redis.call('GET', KEYS[1]) "
-            "if not cur then return false end "
-            "local next = tonumber(cur) - tonumber(ARGV[1]) "
-            "if next < 0 then next = 0 end "
-            "redis.call('SET', KEYS[1], next) "
-            "redis.call('SET', KEYS[2], ARGV[4]) "
-            "if tonumber(ARGV[2]) > 0 then "
-            "redis.call('EXPIRE', KEYS[1], ARGV[2]) redis.call('EXPIRE', KEYS[2], ARGV[2]) end "
-            "return tostring(next)"
-        )
-        result: Final = cast(  # cast-ok: Redis eval returns the Lua scalar or nil
-            "str | bytes | None",
-            await _redis_client.eval(
-                lua,
-                2,
-                namespaced_key,
-                self.spend_counter_generation_key(namespaced_key),
-                str(value),
-                str(int(_used_ttl or 0)),
-                expected_generation,
-                str(uuid.uuid4()),
-            ),
-        )
-        return float(result) if result is not None else None
-
     async def flush_cache_buffer(self):
         print_verbose(f"flushing to redis....reached size of buffer {len(self.redis_batch_writing_buffer)}")
         await self.async_set_cache_pipeline(self.redis_batch_writing_buffer)
@@ -1851,7 +1576,7 @@ class RedisCache(BaseCache):
             log_redis_failure(
                 verbose_logger, logging.ERROR, "litellm.caching.caching: get() - Got exception from REDIS", e
             )
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
 
     def _run_redis_mget_operation(self, keys: list[str]) -> Sequence[bytes | str | None]:
         """
@@ -1888,12 +1613,12 @@ class RedisCache(BaseCache):
         key_value_dict = {}
         _key_list: Final = [key for key in key_list if key is not None]
         start_time: Final = time.time()
-        admission: Final = _enter_circuit_breaker(self._circuit_breaker, "batch_get_cache")
+        admission: Final = _enter_circuit_breaker(self._health, "batch_get_cache")
 
         try:
             _keys: Final = [self.check_and_fix_namespace(key=cache_key or "") for cache_key in _key_list]
             results: Final = self._run_redis_mget_operation(keys=_keys)
-            _exit_circuit_breaker(self._circuit_breaker, admission)
+            _exit_circuit_breaker(admission)
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
             self.service_logger_obj.service_success_hook(
@@ -1931,11 +1656,13 @@ class RedisCache(BaseCache):
                 parent_otel_span=parent_otel_span,
             )
             log_redis_failure(verbose_logger, logging.ERROR, "Error occurred in batch get cache", e)
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
             return key_value_dict
 
     @_redis_circuit_breaker_guard
-    async def async_get_cache(self, key, parent_otel_span: Span | None = None, **kwargs):
+    async def async_get_cache(
+        self, key, parent_otel_span: Span | None = None, *, raise_on_error: bool = False, **kwargs
+    ):
         from redis.asyncio import Redis
 
         _redis_client: Final[Redis] = self.init_async_client()
@@ -1978,7 +1705,9 @@ class RedisCache(BaseCache):
                 )
             )
             print_verbose(f"litellm.caching.caching: async get() - Got exception from REDIS: {e}")
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            if raise_on_error:
+                raise
+            _record_swallowed_redis_failure(self._health, e)
 
     @_redis_circuit_breaker_guard
     async def async_batch_get_cache(
@@ -2052,16 +1781,8 @@ class RedisCache(BaseCache):
                 )
             )
             log_redis_failure(verbose_logger, logging.ERROR, "Error occurred in async batch get cache", e)
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
             return key_value_dict
-
-    @_redis_circuit_breaker_guard
-    async def async_batch_get_cache_strict(self, key_list: Sequence[str]) -> Mapping[str, object]:
-        keys: Final = [self.check_and_fix_namespace(key=key) for key in key_list]
-        results: Final = await self._async_run_redis_mget_operation(keys=keys)
-        return MappingProxyType(
-            {key: self._get_cache_logic(cached_response=value) for key, value in zip(key_list, results, strict=True)}
-        )
 
     def sync_ping(self) -> bool:
         """
@@ -2217,8 +1938,6 @@ class RedisCache(BaseCache):
     async def async_delete_cache(self, key: str):
         _redis_client: Final = self._async_commands()
         key = self.check_and_fix_namespace(key=key)
-        if self.is_key_spend_counter(key):
-            return await _redis_client.delete(key, self.spend_counter_generation_key(key))
         # keys is str
         return await _redis_client.delete(key)
 
@@ -2238,17 +1957,6 @@ class RedisCache(BaseCache):
             print_verbose(
                 f"Increment ASYNC Redis Cache PIPELINE: key: {cache_key}\nValue {increment_op['increment_value']}\nttl={increment_op['ttl']}"
             )
-            if self.is_key_spend_counter(cache_key):
-                pipe.eval(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # RedisCluster stubs omit queued EVAL
-                    *self.spend_counter_write_command(
-                        cache_key,
-                        increment_op["increment_value"],
-                        "increment",
-                        increment_op["ttl"],
-                        refresh_ttl=True,
-                    )
-                )
-                continue
             pipe.incrbyfloat(cache_key, increment_op["increment_value"])
             if increment_op["ttl"] is not None:
                 _td = timedelta(seconds=increment_op["ttl"])
@@ -2257,7 +1965,7 @@ class RedisCache(BaseCache):
         results: Final = await pipe.execute()
         # only return float values
         verbose_logger.debug("Increment ASYNC Redis Cache PIPELINE: results: %s", results)
-        return [float(r) for r in results if isinstance(r, (float, str, bytes))]
+        return [r for r in results if isinstance(r, float)]
 
     @_redis_circuit_breaker_guard
     async def async_increment_pipeline(
@@ -2347,7 +2055,7 @@ class RedisCache(BaseCache):
             return ttl
         except Exception as e:
             verbose_logger.debug("Redis TTL Error: %s", e)
-            _record_swallowed_redis_failure(self._circuit_breaker, e)
+            _record_swallowed_redis_failure(self._health, e)
             return None
 
     @_redis_circuit_breaker_guard
@@ -2356,18 +2064,7 @@ class RedisCache(BaseCache):
         _used_ttl: Final = self.get_ttl(ttl=ttl)
         if _used_ttl is None:
             return False
-        namespaced_key: Final = self.check_and_fix_namespace(key=key)
-        if self.is_key_spend_counter(namespaced_key):
-            return (
-                await self._async_write_spend_counter(
-                    namespaced_key,
-                    0.0,
-                    "refresh",
-                    _used_ttl,
-                )
-                is not None
-            )
-        return await self._async_commands().expire(namespaced_key, _used_ttl)
+        return await self._async_commands().expire(self.check_and_fix_namespace(key=key), _used_ttl)
 
     @_redis_circuit_breaker_guard
     async def async_rpush(
