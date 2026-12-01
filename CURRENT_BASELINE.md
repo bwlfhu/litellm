@@ -13,3 +13,5 @@
 发布验收包括逐 Pod 真实 Chat 请求、Messages、Responses、流式结束帧、工具往返、协作函数、正向费用、统计接口和浏览器 Logs 页面。部署后的观察不能代表长期稳定性
 
 详细配置调整、验证证据、已知限制和回退方法见 [生产发布记录](docs/upgrades/v1.111.1/PRODUCTION_RELEASE.zh-CN.md)
+
+2026-12-01 四个 Gemini 4 部署已切换为 Google AI Studio 原生协议，模型组、部署 ID 和凭据保留，验证和费用入库结果见 [Gemini 4 协议切换记录](docs/upgrades/v1.111.1/GEMINI4_PROTOCOL_SWITCH.zh-CN.md)
