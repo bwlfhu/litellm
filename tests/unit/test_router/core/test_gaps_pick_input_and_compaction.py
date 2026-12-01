@@ -240,6 +240,35 @@ def test_the_routing_context_pre_call_checks_refuse_a_count_over_the_window(make
         )
 
 
+def test_the_routing_context_keeps_a_declared_limit_for_an_unmapped_backend(make_core: MakeCore) -> None:
+    backend: Final = {
+        "model_name": "unmapped-context",
+        "model_info": {"id": "unmapped-context-deployment", "max_input_tokens": 5},
+    }
+    context: Final = RoutingContext(make_core(model_list=[windowed("unmapped-context", "context-registry", 100)]))  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="Max Input Tokens=5"):
+        context.pre_call_checks(
+            model="unmapped-context",
+            healthy_deployments=[backend],
+            messages=MESSAGES,  # pyright: ignore[reportArgumentType]
+            request_kwargs={},
+            input_token_count=6,
+            skip_inline_token_count=True,
+            request_deployments=[backend],  # pyright: ignore[reportArgumentType]
+        )
+
+    assert context.pre_call_checks(
+        model="unmapped-context",
+        healthy_deployments=[backend],
+        messages=MESSAGES,  # pyright: ignore[reportArgumentType]
+        request_kwargs={},
+        input_token_count=4,
+        skip_inline_token_count=True,
+        request_deployments=[backend],  # pyright: ignore[reportArgumentType]
+    ) == (backend,)
+
+
 def test_the_routing_context_pre_call_checks_drop_a_deployment_outside_the_region(make_core: MakeCore) -> None:
     ctx: Final = RoutingContext(make_core(model_list=REGIONAL))  # pyright: ignore[reportArgumentType]
     kept: Final = ctx.pre_call_checks(

@@ -2716,12 +2716,19 @@ class BaseLLMHTTPHandler:
         )
 
         # Prepare request body
-        request_body: Final = anthropic_messages_provider_config.transform_anthropic_messages_request(
+        provider_request_body: Final = anthropic_messages_provider_config.transform_anthropic_messages_request(
             model=model,
             messages=messages,
             anthropic_messages_optional_request_params=request_params,
             litellm_params=litellm_params,
             headers=headers,
+        )
+        from litellm.llms.anthropic.messages.native.request_compatibility import (
+            normalize_ent_disabled_thinking_effort,
+        )
+
+        request_body: Final = _JSON_OBJECT.validate_python(
+            normalize_ent_disabled_thinking_effort(_JSON_OBJECT.validate_python(provider_request_body), api_base)
         )
         logging_obj.stream = stream
         logging_obj.model_call_details.update(request_body)

@@ -461,18 +461,13 @@ def update_kwargs_with_deployment(
     model_group: Final = metadata.get("model_group")
     access_groups: Final = model_info.get("access_groups")
     model_id: Final = model_info.get("id")
-    if (
-        model_id is not None
-        and isinstance(model_group, str)
-        and isinstance(access_groups, list)
-        and access_groups
-        and isinstance(access_groups[0], str)
-        and access_groups[0]
-    ):
-        kwargs["_litellm_routing_stats_metadata"] = {
+    first_group: Final = access_groups[0] if isinstance(access_groups, list) and access_groups else None
+    has_channel: Final = isinstance(first_group, str) and bool(first_group)
+    if model_id is not None and isinstance(model_group, str) and has_channel:
+        kwargs["_litellm_routing_stats_metadata"] = {  # rebind-ok: callback snapshot
             "model_id": str(model_id),
             "model_group": model_group,
-            "channel": access_groups[0],
+            "channel": first_group,
             "api_base": deployment_api_base,
         }
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"

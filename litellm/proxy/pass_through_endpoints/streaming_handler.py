@@ -368,6 +368,22 @@ class PassThroughStreamingHandler:
             and is_message_stop_chunk(complete_frames)
             and not is_provider_error_chunk(complete_frames)
         )
+        if endpoint_type == EndpointType.ANTHROPIC:
+            from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
+
+            error_event: Final = parse_anthropic_error_event(complete_frames)
+            if error_event is not None:
+                error_type, message, status_code = error_event
+                await PassThroughStreamingHandler.schedule_stream_failure_logging(
+                    litellm_logging_obj=litellm_logging_obj,
+                    endpoint_type=endpoint_type,
+                    request_body=request_body,
+                    raw_bytes=raw_bytes,
+                    exception=anthropic_error_frame_exception(
+                        error_type, message, status_code, str(litellm_logging_obj.model)
+                    ),
+                )
+                return
         try:
             # TinyFish billing is owned by the detached poller; the $0 fallback below is only for streams with no run_id
             if endpoint_type == EndpointType.TINYFISH:

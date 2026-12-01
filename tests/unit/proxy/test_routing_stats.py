@@ -1,5 +1,5 @@
-import socket
 import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -20,8 +20,6 @@ from litellm.proxy.observability.observability_endpoints import (
     router as observability_router,
 )
 from litellm.proxy.observability.routing_stats import RoutingStatsLogger, RoutingStatsStore
-from litellm.router_utils.cooldown_cache import CooldownCache
-from litellm.router_utils.health_state_cache import DeploymentHealthCache
 from litellm.utils import Rules, function_setup
 
 
@@ -398,24 +396,43 @@ def _user(role: LitellmUserRoles) -> UserAPIKeyAuth:
 
 
 class FakeStatusRedis:
-    def __init__(self, values=None, health_state=None):
-        self.values = values or {}
+    def __init__(
+        self,
+        cooldowns: Mapping[str, Mapping[str, object]] | None = None,
+        health_state: Mapping[str, Mapping[str, object]] | None = None,
+        *,
+        has_redis: bool = True,
+        fail: bool = False,
+    ) -> None:
+        self.cooldowns: Final = cooldowns or {}
         self.health_state = health_state
-        self.batch_get_keys = []
-        self.get_keys = []
+        self.has_redis = has_redis
+        self.fail = fail
+        self.cooldown_reads: list[tuple[str, ...]] = []
 
-    async def async_batch_get_cache_strict(self, key_list):
-        self.batch_get_keys.append(key_list)
-        return {
-            key: self.health_state if key == DeploymentHealthCache.CACHE_KEY else self.values.get(key)
-            for key in key_list
-        }
+    async def async_get_active_cooldowns(
+        self, model_ids: Sequence[str], parent_otel_span: object | None = None
+    ) -> tuple[tuple[str, Mapping[str, object]], ...]:
+        if self.fail:
+            raise RuntimeError("status store unavailable")
+        self.cooldown_reads.append(tuple(model_ids))
+        return tuple((model_id, self.cooldowns[model_id]) for model_id in model_ids if model_id in self.cooldowns)
+
+    async def get(self) -> Mapping[str, Mapping[str, object]] | None:
+        if self.fail:
+            raise RuntimeError("status store unavailable")
+        return self.health_state
 
 
-def _status_router(redis_cache, deployments):
+def _status_router(status_store: FakeStatusRedis | None, deployments: list[dict[str, object]]) -> SimpleNamespace:
+    store: Final = status_store or FakeStatusRedis(has_redis=False)
     return SimpleNamespace(
-        cache=SimpleNamespace(redis_cache=redis_cache),
-        health_state_cache=SimpleNamespace(staleness_threshold=60.0),
+        health=lambda: SimpleNamespace(
+            cooldowns=SimpleNamespace(
+                cooldown_store=store, async_get_active_cooldowns=store.async_get_active_cooldowns
+            ),
+            health_checks=SimpleNamespace(store=store, staleness_threshold=60.0),
+        ),
         get_model_list=lambda: deployments,
     )
 
@@ -490,7 +507,7 @@ async def test_model_status_endpoint_returns_503_without_router_or_redis(monkeyp
     monkeypatch.setattr(
         proxy_server,
         "llm_router",
-        _status_router(redis_cache=None, deployments=[]),
+        _status_router(status_store=None, deployments=[]),
     )
     monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
     with pytest.raises(HTTPException) as exc_info:
@@ -503,10 +520,9 @@ async def test_model_status_endpoint_returns_only_fresh_redis_exceptions(monkeyp
     from litellm.proxy import proxy_server
 
     now = time.time()
-    cooldown_key = CooldownCache.get_cooldown_cache_key("deployment-cooldown")
     redis_cache = FakeStatusRedis(
-        values={
-            cooldown_key: {
+        cooldowns={
+            "deployment-cooldown": {
                 "exception_received": "upstream failed ****************",
                 "status_code": "502",
                 "timestamp": now,
@@ -556,8 +572,9 @@ async def test_model_status_endpoint_returns_only_fresh_redis_exceptions(monkeyp
     assert response.items[0].cooldown.status_code == 502
     assert response.items[1].states == ("health_unhealthy",)
     assert response.items[1].health.reason == "background_health_check_failed"
-    assert len(redis_cache.batch_get_keys) == 1
-    assert DeploymentHealthCache.CACHE_KEY in redis_cache.batch_get_keys[0]
+    assert redis_cache.cooldown_reads == [
+        ("deployment-cooldown", "deployment-health", "deployment-stale", "deployment-healthy")
+    ]
 
 
 @pytest.mark.asyncio
@@ -567,8 +584,8 @@ async def test_model_status_endpoint_combines_states_and_filters_model(monkeypat
     now = time.time()
     deployment_id = "deployment-both"
     redis_cache = FakeStatusRedis(
-        values={
-            CooldownCache.get_cooldown_cache_key(deployment_id): {
+        cooldowns={
+            deployment_id: {
                 "exception_received": "failed",
                 "status_code": 429,
                 "timestamp": now,
@@ -604,24 +621,17 @@ async def test_model_status_endpoint_combines_states_and_filters_model(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_model_status_reports_real_redis_read_failure_as_503(monkeypatch):
+async def test_model_status_reports_redis_read_failure_as_503(monkeypatch):
     from litellm.proxy import proxy_server
 
-    with socket.socket() as unavailable_redis:
-        unavailable_redis.bind(("127.0.0.1", 0))
-        redis_cache: Final = RedisCache(
-            host="127.0.0.1",
-            port=unavailable_redis.getsockname()[1],
-            socket_timeout=0.05,
-            socket_connect_timeout=0.05,
-        )
-        monkeypatch.setattr(
-            proxy_server,
-            "llm_router",
-            _status_router(redis_cache, [{"model_name": "model-a", "model_info": {"id": "deployment-a"}}]),
-        )
-        with pytest.raises(HTTPException) as exc_info:
-            await get_model_status(model=None, user_api_key_dict=_user(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY))
+    status_store = FakeStatusRedis(fail=True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        _status_router(status_store, [{"model_name": "model-a", "model_info": {"id": "deployment-a"}}]),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await get_model_status(model=None, user_api_key_dict=_user(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY))
 
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == "Unable to read model status from Redis"
@@ -631,7 +641,7 @@ async def test_model_status_reports_real_redis_read_failure_as_503(monkeypatch):
 async def test_model_status_missing_redis_keys_remain_successful(monkeypatch):
     from litellm.proxy import proxy_server
 
-    redis_cache: Final = FakeStatusRedis(values={}, health_state=None)
+    redis_cache: Final = FakeStatusRedis(cooldowns={}, health_state=None)
     monkeypatch.setattr(
         proxy_server,
         "llm_router",

@@ -196,10 +196,10 @@ from litellm.proxy.common_utils.token_count_settings import (
     resolve_token_count_settings,
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
-from litellm.proxy.observability.observability_endpoints import router as observability_router
-from litellm.proxy.observability.routing_stats import initialize_routing_stats
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
+from litellm.proxy.observability.observability_endpoints import router as observability_router
+from litellm.proxy.observability.routing_stats import initialize_routing_stats
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
@@ -11293,7 +11293,7 @@ async def async_data_generator(
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
-            and not provider_output_started
+            and not (error_state.terminal_emitted if error_state is not None else provider_output_started)
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 

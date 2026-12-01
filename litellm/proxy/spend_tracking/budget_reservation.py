@@ -399,34 +399,9 @@ async def release_budget_reservation(budget_reservation: dict | None) -> None:
 async def release_budget_reservation_on_cancel(
     budget_reservation: dict[str, object] | None,  # mutable-ok: stamps finalized on the caller's reservation
 ) -> None:
-    """Reconcile a still-open reservation when the request is cancelled mid-flight.
-
-    A client disconnect or timeout cancels the request task, which surfaces as
-    CancelledError / GeneratorExit rather than a normal exception, so neither the
-    success cost callback nor the failure hook runs and the pre-call reservation
-    is never reconciled. Left alone it pins the spend counter above real spend
-    and 429s subsequent requests until the counter's TTL expires.
-
-    Reconcile to the request's input-token cost rather than refunding to zero:
-    by the time a request is cancelled in-flight the provider call was already
-    dispatched, so the input tokens were billed even if no chunk reached the
-    client. Refunding to zero would let a caller abort pre-token to dodge that
-    charge; the worst-case output portion of the reservation is still released.
-
-    asyncio.shield keeps the reconcile running to completion even though the
-    surrounding task is being cancelled. The `finalized` guard makes this a no-op
-    when success/failure handling already reconciled, so calling it on every
-    cancellation path is safe.
-    """
-    if not budget_reservation or budget_reservation.get("finalized") is True:
-        return
-    input_cost: Final = budget_reservation.get("input_cost")
-    incurred_cost: Final = float(input_cost) if isinstance(input_cost, (int, float)) else 0.0
     try:
-        await asyncio.shield(
-            reconcile_budget_reservation(budget_reservation=budget_reservation, actual_cost=incurred_cost)
-        )
-    except (asyncio.CancelledError, Exception):
+        await release_or_invalidate_budget_reservation(budget_reservation)
+    except asyncio.CancelledError:
         pass
 
 

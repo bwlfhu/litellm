@@ -188,8 +188,14 @@ def _max_input_tokens(registry: PreCallRegistry, model: str, deployment: Mapping
             deployment=deployment, received_model_name=model
         )
     except Exception as e:  # noqa: BLE001  # best-effort: an unmappable deployment must not hide the others
-        verbose_router_logger.debug("litellm.router.py::_deployment_max_input_tokens: skipping deployment. Got - %s", e)
-        return None
+        verbose_router_logger.debug("litellm.router.py::_deployment_max_input_tokens: model lookup failed. Got - %s", e)
+        declared_info: Final = deployment.get("model_info")
+        declared_limit: Final = declared_info.get("max_input_tokens") if isinstance(declared_info, Mapping) else None
+        return (
+            declared_limit
+            if isinstance(declared_limit, int) and not isinstance(declared_limit, bool) and declared_limit > 0
+            else None
+        )
     max_input_tokens: Final = model_info.get("max_input_tokens")
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 

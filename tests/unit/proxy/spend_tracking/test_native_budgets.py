@@ -231,7 +231,7 @@ Settle: TypeAlias = Callable[[dict[str, object]], Awaitable[object]]
 SETTLEMENTS: Final = {
     "success_charges_the_actual_cost": lambda reservation: reconcile_budget_reservation(reservation, 0.002),
     "failure_refunds_the_hold": release_or_invalidate_budget_reservation,
-    "cancel_keeps_the_input_cost": release_budget_reservation_on_cancel,
+    "cancel_releases_unbilled_cost": release_budget_reservation_on_cancel,
 }
 
 
@@ -265,7 +265,7 @@ EXITS: Final[Mapping[str, Settle]] = {
     "db_logger_releases_an_uncharged_row": release_budget_reservation,
     "db_logger_releases_after_a_failed_write": release_or_invalidate_budget_reservation,
     "failure_hook_releases": release_or_invalidate_budget_reservation,
-    "client_disconnect_keeps_the_input_cost": release_budget_reservation_on_cancel,
+    "client_disconnect_releases_unbilled_cost": release_budget_reservation_on_cancel,
     "request_end_releases_an_unbound_hold": release_unbound_budget_reservation,
 }
 

@@ -498,7 +498,9 @@ class RoutingStatsLogger(CustomLogger):
         model_id: Final = metadata.get("model_id")
         model_group: Final = metadata.get("model_group")
         channel: Final = metadata.get("channel")
-        if model_id is None or not isinstance(model_group, str) or not isinstance(channel, str) or not channel:
+        if model_id is None or not isinstance(model_group, str):
+            return None
+        if not isinstance(channel, str) or not channel:
             return None
         return {
             "model_id": str(model_id),

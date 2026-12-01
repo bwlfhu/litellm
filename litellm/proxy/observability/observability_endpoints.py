@@ -13,8 +13,6 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.observability.routing_stats import RoutingStatsStore
-from litellm.router_utils.cooldown_cache import CooldownCache
-from litellm.router_utils.health_state_cache import DeploymentHealthCache
 
 router: Final = APIRouter()
 
@@ -134,7 +132,9 @@ def _deployment_identity(deployment: Mapping[str, object], model: str | None) ->
         )
         if isinstance(name, str) and name
     )
-    if not deployment_id or not model_group or (model is not None and model not in names):
+    if not deployment_id or not model_group:
+        return None
+    if model is not None and model not in names:
         return None
     return deployment_id, model_group
 
@@ -267,7 +267,7 @@ async def get_model_status(
     if not user_api_key_has_admin_view(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin view permission required")
 
-    from litellm.proxy.proxy_server import llm_router, redis_usage_cache
+    from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None:
         raise HTTPException(
@@ -275,9 +275,11 @@ async def get_model_status(
             detail="Model status requires an initialized LiteLLM Router",
         )
 
-    router_redis_cache: Final = getattr(getattr(llm_router, "cache", None), "redis_cache", None)
-    redis_cache_value: Final = router_redis_cache if router_redis_cache is not None else redis_usage_cache
-    if redis_cache_value is None:
+    router_health: Final = llm_router.health()
+    cooldown_cache: Final = router_health.cooldowns
+    cooldown_store: Final = cooldown_cache.cooldown_store
+    health_checks: Final = router_health.health_checks
+    if not cooldown_store.has_redis or not health_checks.store.has_redis:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Model status requires a configured Router Redis instance",
@@ -292,24 +294,24 @@ async def get_model_status(
             returned=0,
             items=(),
         )
-    cooldown_keys: Final = tuple(
-        CooldownCache.get_cooldown_cache_key(deployment_id) for deployment_id, _ in deployments
-    )
-    health_cache_key: Final = DeploymentHealthCache.CACHE_KEY
     try:
-        status_values: Final = await redis_cache_value.async_batch_get_cache_strict(
-            key_list=(*cooldown_keys, health_cache_key)
+        cooldown_values: Final = MappingProxyType(
+            dict(
+                await cooldown_cache.async_get_active_cooldowns(
+                    model_ids=tuple(deployment_id for deployment_id, _ in deployments),
+                    parent_otel_span=None,
+                )
+            )
         )
+        health_values: Final = await health_checks.store.get() or _EMPTY_MAPPING
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to read model status from Redis",
         ) from exc
 
-    health_values: Final = _as_mapping(status_values.get(health_cache_key)) or _EMPTY_MAPPING
     now: Final = time.time()
-    health_cache: Final = getattr(getattr(llm_router, "health_state_cache", None), "staleness_threshold", 0.0)
-    staleness_threshold: Final = _as_float(health_cache) or 0.0
+    staleness_threshold: Final = _as_float(health_checks.staleness_threshold) or 0.0
     items: Final = tuple(
         filter(
             None,
@@ -317,7 +319,7 @@ async def get_model_status(
                 _build_model_status_item(
                     deployment_id=deployment_id,
                     model_group=model_group,
-                    cooldown_value=status_values.get(CooldownCache.get_cooldown_cache_key(deployment_id)),
+                    cooldown_value=cooldown_values.get(deployment_id),
                     health_value=health_values.get(deployment_id),
                     now=now,
                     staleness_threshold=staleness_threshold,

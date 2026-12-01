@@ -50,11 +50,11 @@
         ]
       ]
     },
-    "test_a_customer_window_that_reset_before_settlement_settles_like_python[client_disconnect_keeps_the_input_cost-window_reset_before_settlement]": {
+    "test_a_customer_window_that_reset_before_settlement_settles_like_python[client_disconnect_releases_unbilled_cost-window_reset_before_settlement]": {
       "python": [
         {
           "<customer_member window counter>": 1.0,
-          "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.00002
+          "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.0
         },
         [
           {
@@ -66,7 +66,7 @@
             "window_reset_at": "<reset_at>"
           },
           {
-            "applied_adjustment": -0.01,
+            "applied_adjustment": -0.01002,
             "counter_key": "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e",
             "entity_id": "e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e",
             "entity_type": "Key",
@@ -75,15 +75,15 @@
         ]
       ]
     },
-    "test_a_customer_window_that_reset_before_settlement_settles_like_python[client_disconnect_keeps_the_input_cost-window_still_open]": {
+    "test_a_customer_window_that_reset_before_settlement_settles_like_python[client_disconnect_releases_unbilled_cost-window_still_open]": {
       "python": [
         {
-          "<customer_member window counter>": 1.00002,
-          "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.00002
+          "<customer_member window counter>": 1.0,
+          "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.0
         },
         [
           {
-            "applied_adjustment": -0.01,
+            "applied_adjustment": -0.01002,
             "counter_key": "<customer_member window counter>",
             "entity_id": "member:1",
             "entity_type": "customer_member",
@@ -91,7 +91,7 @@
             "window_reset_at": "<reset_at>"
           },
           {
-            "applied_adjustment": -0.01,
+            "applied_adjustment": -0.01002,
             "counter_key": "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e",
             "entity_id": "e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e",
             "entity_type": "Key",
@@ -1224,11 +1224,11 @@
         ]
       ]
     },
-    "test_every_exit_settles_the_native_hold_like_python[client_disconnect_keeps_the_input_cost]": {
+    "test_every_exit_settles_the_native_hold_like_python[client_disconnect_releases_unbilled_cost]": {
       "python": [
         {
-          "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.00002,
-          "spend:team:team-1": 2.00002,
+          "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.0,
+          "spend:team:team-1": 2.0,
           "spend:user:user-1": 0.5
         },
         true
@@ -1484,10 +1484,10 @@
         ]
       ]
     },
-    "test_native_settlement_matches_python[cancel_keeps_the_input_cost]": {
+    "test_native_settlement_matches_python[cancel_releases_unbilled_cost]": {
       "python": {
-        "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.00002,
-        "spend:team:team-1": 2.00002
+        "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 1.0,
+        "spend:team:team-1": 2.0
       }
     },
     "test_native_settlement_matches_python[failure_refunds_the_hold]": {
@@ -1531,16 +1531,16 @@
         }
       ]
     },
-    "test_settling_a_counter_that_went_inconsistent_reseeds_it_like_python[client_disconnect_keeps_the_input_cost-counter_expired]": {
+    "test_settling_a_counter_that_went_inconsistent_reseeds_it_like_python[client_disconnect_releases_unbilled_cost-counter_expired]": {
       "python": {
-        "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 0.25002,
-        "spend:team:team-1": 2.00002
+        "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 0.25,
+        "spend:team:team-1": 2.0
       }
     },
-    "test_settling_a_counter_that_went_inconsistent_reseeds_it_like_python[client_disconnect_keeps_the_input_cost-counter_would_go_negative]": {
+    "test_settling_a_counter_that_went_inconsistent_reseeds_it_like_python[client_disconnect_releases_unbilled_cost-counter_would_go_negative]": {
       "python": {
-        "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 0.25002,
-        "spend:team:team-1": 2.00002
+        "spend:key:e2e334f67f701e2e5c6521ebf66a60511702c063cf7444ce7e8d478b42ade91e": 0.25,
+        "spend:team:team-1": 2.0
       }
     },
     "test_settling_a_counter_that_went_inconsistent_reseeds_it_like_python[db_logger_charges_the_row-counter_expired]": {

@@ -11451,6 +11451,46 @@ export interface paths {
         patch: operations["nvidia_nim_proxy_route_nvidia_nim__endpoint__patch"];
         trace?: never;
     };
+    "/observability/model-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Model Status
+         * @description Return active model exceptions stored in the Router's Redis cache.
+         */
+        get: operations["get_model_status_observability_model_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/observability/routing-stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Routing Stats
+         * @description Return current deployment routing aggregates from coordination Redis.
+         */
+        get: operations["get_routing_stats_observability_routing_stats_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ocr": {
         parameters: {
             query?: never;
@@ -32886,6 +32926,19 @@ export interface components {
             /** Type */
             type?: string;
         };
+        /** CooldownStatus */
+        CooldownStatus: {
+            /** Message */
+            message: string | null;
+            /** Remaining Seconds */
+            remaining_seconds: number;
+            /** Started At */
+            started_at: string | null;
+            /** Status Code */
+            status_code: number | null;
+            /** Until */
+            until: string | null;
+        };
         /**
          * CoordinationRedisNode
          * @description A single startup node of a cluster-mode Redis used for proxy coordination.
@@ -35865,6 +35918,13 @@ export interface components {
              * @description Token for Vault token-based authentication
              */
             vault_token?: string | null;
+        };
+        /** HealthStatus */
+        HealthStatus: {
+            /** Checked At */
+            checked_at: string | null;
+            /** Reason */
+            reason: string | null;
         };
         /** Hyperparameters */
         Hyperparameters: {
@@ -41448,6 +41508,33 @@ export interface components {
             system_fingerprint?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** ModelStatusItem */
+        ModelStatusItem: {
+            cooldown: components["schemas"]["CooldownStatus"] | null;
+            /** Deployment Id */
+            deployment_id: string;
+            health: components["schemas"]["HealthStatus"] | null;
+            /** Model Group */
+            model_group: string;
+            /** States */
+            states: ("cooldown" | "health_unhealthy")[];
+        };
+        /** ModelStatusResponse */
+        ModelStatusResponse: {
+            /** As Of */
+            as_of: string;
+            /** Items */
+            items: components["schemas"]["ModelStatusItem"][];
+            /** Returned */
+            returned: number;
+            /** Router Deployments */
+            router_deployments: number;
+            /**
+             * Source
+             * @constant
+             */
+            source: "redis";
         };
         /** ModelTopKeysResponse */
         ModelTopKeysResponse: {
@@ -47679,6 +47766,53 @@ export interface components {
             routing_strategy_args?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** RoutingStatsItem */
+        RoutingStatsItem: {
+            /** Active Requests */
+            active_requests: number;
+            /** Api Base */
+            api_base: string;
+            /** Channel */
+            channel: string;
+            /** Failure */
+            failure: number;
+            /** Last Seen */
+            last_seen: string;
+            /** Latency Avg Ms */
+            latency_avg_ms: number | null;
+            /** Latency Max Ms */
+            latency_max_ms: number | null;
+            /** Latency Overflow Count */
+            latency_overflow_count: number;
+            /** Latency P50 Ms */
+            latency_p50_ms: number | null;
+            /** Latency P95 Ms */
+            latency_p95_ms: number | null;
+            /** Model Group */
+            model_group: string;
+            /** Model Id */
+            model_id: string;
+            /** Requests */
+            requests: number;
+            /** Success */
+            success: number;
+            /** Upstream Attempts */
+            upstream_attempts: number;
+            /** Upstream Failure */
+            upstream_failure: number;
+        };
+        /** RoutingStatsResponse */
+        RoutingStatsResponse: {
+            /** As Of */
+            as_of: string;
+            /** Items */
+            items: components["schemas"]["RoutingStatsItem"][];
+            /**
+             * Window
+             * @enum {string}
+             */
+            window: "1m" | "5m" | "15m";
         };
         /**
          * Run
@@ -71853,6 +71987,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_model_status_observability_model_status_get: {
+        parameters: {
+            query?: {
+                model?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_routing_stats_observability_routing_stats_get: {
+        parameters: {
+            query?: {
+                window?: "1m" | "5m" | "15m";
+                channel?: string | null;
+                model_group?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingStatsResponse"];
                 };
             };
             /** @description Validation Error */

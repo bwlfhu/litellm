@@ -16,6 +16,7 @@ The mechanism works without any cache and supports two encoding strategies:
 """
 
 import datetime
+import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -214,6 +215,43 @@ class TestUpdateEncryptedContentItemIds:
 
 
 class TestEncryptedContentWrapping:
+    @pytest.mark.parametrize("item_type", ("function_call_output", "custom_tool_call_output"))
+    def test_affinity_reads_encrypted_tool_output(self, item_type: str) -> None:
+        marked: Final = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("opaque", "deployment-1")
+        item: Final = {
+            "type": item_type,
+            "call_id": "call_probe",
+            "output": [{"type": "encrypted_content", "encrypted_content": marked}],
+        }
+
+        assert EncryptedContentAffinityCheck._model_id_of_input_item(item) == "deployment-1"
+
+    def test_affinity_reads_marked_collaboration_argument(self) -> None:
+        marked: Final = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("opaque", "deployment-1")
+        item: Final = {
+            "type": "function_call",
+            "namespace": "collaboration",
+            "name": "send_message",
+            "arguments": json.dumps({"target": "/root", "message": marked}),
+        }
+
+        assert EncryptedContentAffinityCheck._model_id_of_input_item(item) == "deployment-1"
+
+    def test_plaintext_collaboration_arguments_keep_encrypted_args_marker(self) -> None:
+        item: Final = {
+            "type": "function_call",
+            "namespace": "collaboration",
+            "name": "send_message",
+            "encrypted_function_args": [],
+            "arguments": json.dumps({"target": "/root", "message": "plain-agent-message"}),
+        }
+
+        response: Final = ResponsesAPIRequestUtils._update_encrypted_content_item_ids_in_response(
+            {"output": [item]}, "deployment-1"
+        )
+
+        assert json.loads(response["output"][0]["arguments"])["message"] == "plain-agent-message"
+
     def test_wrap_and_unwrap_encrypted_content(self):
         """Test wrapping encrypted_content with model_id metadata."""
         model_id = "deployment-1"

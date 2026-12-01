@@ -36,6 +36,8 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
@@ -54,6 +56,10 @@ from litellm.proxy.proxy_server import (
     data_generator,
     select_data_generator,
 )
+from litellm.proxy.spend_tracking.budget_reservation import reconcile_budget_reservation
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore
+from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
     ErrorEvent,
     OutputTextDeltaEvent,
@@ -186,7 +192,9 @@ async def test_responses_stream_sends_no_failure_event_after_an_upstream_error_e
     async def upstream() -> AsyncIterator[BaseModel | Mapping[str, object]]:
         yield created
         yield as_chunk(error_event)
-        raise litellm.APIError(status_code=500, message="Stream close failed", llm_provider="openai", model="local-model")
+        raise litellm.APIError(
+            status_code=500, message="Stream close failed", llm_provider="openai", model="local-model"
+        )
 
     frames: Final = tuple(
         [
@@ -297,7 +305,9 @@ def _self_referencing_chunk() -> Mapping[str, object]:
 
 def _chunk_holding_itself_twice() -> Mapping[str, object]:
     chunk: Final[dict[str, object]] = {"type": "response.output_text.delta"}
-    chunk.update(left=chunk, right=chunk)  # mutable-ok: a self-reference needs the dict to exist before it can hold itself
+    chunk.update(
+        left=chunk, right=chunk
+    )  # mutable-ok: a self-reference needs the dict to exist before it can hold itself
     return chunk
 
 
@@ -333,7 +343,9 @@ _REDACTED_HEADERS: Final = RedactedDict({"authorization": "Bearer hook-canary"})
         "holds_itself_twice",
     ],
 )
-def test_responses_sse_chunk_that_json_cannot_show_as_printed_keeps_the_base_frame(chunk: Mapping[object, object]) -> None:
+def test_responses_sse_chunk_that_json_cannot_show_as_printed_keeps_the_base_frame(
+    chunk: Mapping[object, object],
+) -> None:
     assert _format_responses_sse_chunk(chunk=chunk) == _format_streaming_sse_chunk(chunk=chunk)
 
 
@@ -1149,7 +1161,9 @@ async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("provider_chunks", "released"), [(0, True), (1, False)], ids=["before_output", "after_output"])
+@pytest.mark.parametrize(
+    ("provider_chunks", "released"), [(0, True), (1, False)], ids=["before_output", "after_output"]
+)
 async def test_async_data_generator_refunds_the_reservation_only_when_the_client_leaves_before_provider_output(
     monkeypatch: pytest.MonkeyPatch, provider_chunks: int, released: bool
 ) -> None:
@@ -1166,7 +1180,9 @@ async def test_async_data_generator_refunds_the_reservation_only_when_the_client
     auth: Final = UserAPIKeyAuth(
         api_key="sk-test-key", budget_reservation={"reserved_cost": 0.01, "input_cost": 0.0, "entries": []}
     )
-    generator: Final = async_data_generator(response=provider(), user_api_key_dict=auth, request_data={"model": "gpt-4"})
+    generator: Final = async_data_generator(
+        response=provider(), user_api_key_dict=auth, request_data={"model": "gpt-4"}
+    )
     for _ in range(provider_chunks):
         await generator.__anext__()
     next_frame: Final = asyncio.ensure_future(generator.__anext__())
@@ -1291,7 +1307,9 @@ def _azure_chunk(choice_fields: dict[str, object], chunk_fields: dict[str, objec
                 choices=[
                     StreamingChoices(
                         index=0,
-                        delta=Delta(content="Red", reasoning_items=[{"type": "reasoning", "id": "rs_1", "summary": []}]),
+                        delta=Delta(
+                            content="Red", reasoning_items=[{"type": "reasoning", "id": "rs_1", "summary": []}]
+                        ),
                     )
                 ],
                 created=0,
@@ -1367,7 +1385,10 @@ def test_serialize_streaming_chunk_keeps_lone_surrogates_a_provider_split_across
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     tool_call: Final = ChatCompletionDeltaToolCall(
-        id="call_1", index=0, type="function", function=Function(name="get_weather", arguments='{"city": "Par\udc00is"}')
+        id="call_1",
+        index=0,
+        type="function",
+        function=Function(name="get_weather", arguments='{"city": "Par\udc00is"}'),
     )
     chunk: Final = ModelResponseStream(
         id="chatcmpl-split",
@@ -1984,7 +2005,9 @@ async def test_responses_stream_failure_sends_the_failure_hook_replacement(monke
     response: Final = ResponsesAPIResponse(id="resp_visible", created_at=1, model="gpt-6-astra", output=[])
 
     async def upstream() -> AsyncIterator[BaseModel]:
-        yield ResponseCreatedEvent.model_validate({"type": "response.created", "sequence_number": 0, "response": response})
+        yield ResponseCreatedEvent.model_validate(
+            {"type": "response.created", "sequence_number": 0, "response": response}
+        )
         raise HTTPException(status_code=400, detail={"error": _BLOCK_MESSAGE})
 
     frames: Final = tuple(
@@ -2053,6 +2076,7 @@ def test_guardrail_block_after_a_keepalive_ping_ends_the_stream_with_an_error_ev
     assert _error_of(frames[-2]) == _BLOCK_ERROR
     assert frames[-1] == "data: [DONE]"
 
+
 class _BlocksKeeperPerChunk(CustomLogger):
     async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
         if "keeper" in response:
@@ -2104,7 +2128,8 @@ _UPSTREAM_BODY: Final = {
             litellm.AuthenticationError(
                 message="Upstream rejected request", llm_provider="openai", model="gpt-6-astra"
             ),
-            "authentication_error", id="authentication_error",
+            "authentication_error",
+            id="authentication_error",
         ),
         pytest.param(
             "upstream_failure",
@@ -2113,26 +2138,35 @@ _UPSTREAM_BODY: Final = {
                 request=httpx.Request("POST", "https://streaming.example/v1/responses"),
                 body={"code": {"reason": "overloaded"}, "type": {"unexpected": "object"}},
             ),
-            "server_error", id="structured_provider_error_fields",
+            "server_error",
+            id="structured_provider_error_fields",
         ),
         pytest.param(
             "upstream_failure",
             litellm.InternalServerError(
                 message="Upstream rejected request", llm_provider="openai", model="gpt-6-astra", body=_UPSTREAM_BODY
             ),
-            "cyber_policy", id="upstream_body_code_and_message",
+            "cyber_policy",
+            id="upstream_body_code_and_message",
         ),
         pytest.param(
             "upstream_failure", RuntimeError("Upstream rejected request"), "server_error", id="builtin_exception"
         ),
         *(
             pytest.param(
-                "upstream_failure", HTTPException(status_code=status, detail="Upstream rejected request"),
-                code, id=f"http_{status}",
+                "upstream_failure",
+                HTTPException(status_code=status, detail="Upstream rejected request"),
+                code,
+                id=f"http_{status}",
             )
             for status, code in (
-                (400, "invalid_request_error"), (403, "permission_error"), (404, "not_found_error"),
-                (408, "request_timeout"), (422, "invalid_request_error"), (500, "server_error"), (503, "server_error"),
+                (400, "invalid_request_error"),
+                (403, "permission_error"),
+                (404, "not_found_error"),
+                (408, "request_timeout"),
+                (422, "invalid_request_error"),
+                (500, "server_error"),
+                (503, "server_error"),
             )
         ),
     ],
@@ -2163,8 +2197,11 @@ async def test_responses_stream_keeps_tool_deltas_and_only_emits_a_valid_termina
         {"type": "response.completed", "sequence_number": 2, "response": response}
     )
     tool_delta: Final = ToolDelta(
-        type="response.function_call_arguments.delta", sequence_number=1, item_id="fc_stream_error",
-        output_index=0, delta='{"path":"partial',
+        type="response.function_call_arguments.delta",
+        sequence_number=1,
+        item_id="fc_stream_error",
+        output_index=0,
+        delta='{"path":"partial',
     )
     original_status: Final = (
         upstream_error.status_code if isinstance(upstream_error, (HTTPException, litellm.AuthenticationError)) else None
@@ -2177,7 +2214,8 @@ async def test_responses_stream_keeps_tool_deltas_and_only_emits_a_valid_termina
             raise upstream_error
         yield (
             UnserializableTerminal(type="response.completed", sequence_number=2, response=response, invalid=object())
-            if terminal == "serialization_failure" else completed
+            if terminal == "serialization_failure"
+            else completed
         )
         if terminal == "failure_after_completed":
             raise litellm.APIError(
@@ -2196,8 +2234,7 @@ async def test_responses_stream_keeps_tool_deltas_and_only_emits_a_valid_termina
     decoded: Final = tuple(frame.decode() if isinstance(frame, bytes) else frame for frame in frames)
     event_frames: Final = tuple(frame for frame in decoded if frame != "data: [DONE]\n\n")
     payloads: Final = tuple(
-        json.loads(next(line[6:] for line in frame.splitlines() if line.startswith("data: ")))
-        for frame in event_frames
+        json.loads(next(line[6:] for line in frame.splitlines() if line.startswith("data: "))) for frame in event_frames
     )
 
     assert len(decoded) == len(event_frames)
@@ -2394,13 +2431,14 @@ def test_select_data_generator_missing_required_kwarg_raises_type_error():
 # ---------------------------------------------------------------------------
 
 
-from litellm.proxy.proxy_server import (  # noqa: E402
+from litellm.proxy.proxy_server import (  # noqa: E402  # noqa: E402
+    _KEEPALIVE_MAX_SECONDS,
+    _KEEPALIVE_MIN_SECONDS,
     _iter_with_keepalive,
     _keepalive_from_deployment_config,
     _make_keepalive_resolver,
     _resolve_keepalive_seconds,
 )
-from litellm.proxy.proxy_server import _KEEPALIVE_MAX_SECONDS, _KEEPALIVE_MIN_SECONDS  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -3425,3 +3463,182 @@ async def test_async_data_generator_lets_other_tasks_run_during_a_stream_that_ne
 
     assert "other" in order[:-1], order
     assert order.index("other") >= 3, order
+
+
+class _StallingResponsesHTTPStream(httpx.AsyncByteStream):
+    def __init__(self, events: tuple[Mapping[str, object], ...], stalled: asyncio.Event) -> None:
+        self.events: Final = events
+        self.stalled: Final = stalled
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self.events:
+            yield f"data: {json.dumps(dict(event))}\n\n".encode()
+        self.stalled.set()
+        await asyncio.Event().wait()
+
+
+class _BudgetSettlementLogger(CustomLogger):
+    def __init__(self, auth: UserAPIKeyAuth) -> None:
+        super().__init__()
+        self.auth: Final = auth
+        self.billed: Final = asyncio.Event()
+        self.cost = 0.0
+        self.calls = 0
+
+    async def async_log_success_event(
+        self,
+        kwargs: dict[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        assert isinstance(response_obj, ResponsesAPIResponse)
+        assert response_obj.usage is not None
+        self.cost = Usage.model_validate(response_obj.usage).total_tokens * 0.001
+        self.calls += 1
+        await reconcile_budget_reservation(self.auth.budget_reservation, actual_cost=self.cost)
+        self.billed.set()
+
+
+def _disconnect_responses_events(kind: str) -> tuple[Mapping[str, object], ...]:
+    response: Final = {
+        "id": "resp_budget_disconnect",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "gpt-6.1-sol",
+        "status": "in_progress",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    created: Final = {"type": "response.created", "sequence_number": 0, "response": response}
+    match kind:
+        case "empty":
+            return ()
+        case "lifecycle":
+            return (created,)
+        case "reasoning":
+            return (
+                created,
+                {
+                    "type": "response.output_item.added",
+                    "sequence_number": 1,
+                    "output_index": 0,
+                    "item": {"type": "reasoning", "id": "rs_1", "summary": []},
+                },
+            )
+        case "text":
+            return (
+                created,
+                {
+                    "type": "response.output_text.delta",
+                    "sequence_number": 1,
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "Hello",
+                },
+            )
+        case "tool":
+            return (
+                created,
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "sequence_number": 1,
+                    "item_id": "fc_1",
+                    "output_index": 0,
+                    "delta": '{"value":1}',
+                },
+            )
+        case "completed":
+            return (
+                created,
+                {
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": {
+                        **response,
+                        "status": "completed",
+                        "usage": {"input_tokens": 30, "output_tokens": 2, "total_tokens": 32},
+                    },
+                },
+            )
+        case _:
+            raise AssertionError(kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ("empty", "lifecycle", "reasoning", "text", "tool", "completed"))
+@pytest.mark.parametrize("disconnect", ("close", "cancel"))
+async def test_cancelled_responses_budget_matches_its_settled_cost(
+    monkeypatch: pytest.MonkeyPatch, kind: str, disconnect: str
+) -> None:
+    cache: Final = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(ps, "spend_counter_store", cache)
+    counter: Final = "spend:key:disconnect-test"
+    await cache.set(counter, 3.0)
+    auth: Final = UserAPIKeyAuth(
+        token="disconnect-test",
+        spend=2.0,
+        max_budget=10.0,
+        budget_reservation={
+            "reserved_cost": 1.0,
+            "input_cost": 0.125,
+            "callback_bound": True,
+            "entries": [
+                {
+                    "counter_key": counter,
+                    "entity_type": "Key",
+                    "entity_id": "disconnect-test",
+                    "reserved_cost": 1.0,
+                    "applied_adjustment": 0.0,
+                }
+            ],
+            "finalized": False,
+        },
+    )
+    recorder: Final = _BudgetSettlementLogger(auth)
+    logging_obj: Final = Logging(
+        model="gpt-6.1-sol",
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 11, 1),
+        litellm_call_id="budget-disconnect",
+        function_id="budget-disconnect",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    stalled: Final = asyncio.Event()
+    events: Final = _disconnect_responses_events(kind)
+    stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_StallingResponsesHTTPStream(events, stalled)),
+        model="gpt-6.1-sol",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-6.1-sol", "input": "hello"},
+        custom_llm_provider="openai",
+    )
+    generator: Final = async_data_generator(
+        response=stream,
+        user_api_key_dict=auth,
+        request_data={"model": "gpt-6.1-sol", "litellm_logging_obj": logging_obj},
+        responses_stream_errors=True,
+    )
+    for _ in events:
+        await generator.__anext__()
+    if disconnect == "cancel" or not events:
+        pending: Final = asyncio.ensure_future(generator.__anext__())
+        await stalled.wait()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        await generator.aclose()
+    if kind in ("text", "tool", "completed"):
+        await asyncio.wait_for(recorder.billed.wait(), timeout=5)
+        assert recorder.calls == 1
+        assert recorder.cost > 0
+    else:
+        assert recorder.calls == 0
+    assert (await cache.read(counter))[0] == pytest.approx(2.0 + recorder.cost)

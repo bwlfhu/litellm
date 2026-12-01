@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -71,6 +72,7 @@ _REASONING_ITEM_EVENT_TYPES: Final = frozenset(
     }
 )
 _CONTENT_PART_EVENT_TYPES: Final = frozenset({"response.content_part.added", "response.content_part.done"})
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
 class _UsageExtraFields(ExtraItemsTypedDict, total=False, extra_items=object):
@@ -178,6 +180,115 @@ def _provider_mapped_params(
 
 class ResponsesAPIRequestUtils:
     """Helper utils for constructing ResponseAPI requests"""
+
+    _COLLABORATION_FUNCTIONS: Final = frozenset({"spawn_agent", "send_message", "followup_task"})
+
+    @classmethod
+    def _is_collaboration_function_call(cls, item: Mapping[str, object]) -> bool:
+        return (
+            item.get("type") == "function_call"
+            and item.get("name") in cls._COLLABORATION_FUNCTIONS
+            and item.get("namespace") in (None, "collaboration")
+        )
+
+    @classmethod
+    def _collaboration_arguments_with_marker(
+        cls, item: Mapping[str, object], model_id: str
+    ) -> Mapping[str, object] | None:
+        if not cls._is_collaboration_function_call(item) or item.get("encrypted_function_args") is not None:
+            return None
+        arguments: Final = item.get("arguments")
+        if not isinstance(arguments, str):
+            return None
+        try:
+            parsed: Final = _JSON_OBJECT_ADAPTER.validate_json(arguments)
+        except (TypeError, ValueError):
+            return None
+        message: Final = parsed.get("message")
+        if not isinstance(message, str):
+            return None
+        parsed["message"] = cls.wrap_encrypted_content_with_model_id(message, model_id)
+        return {**item, "arguments": json.dumps(parsed, separators=(",", ":"))}
+
+    @classmethod
+    def wrap_encrypted_collaboration_arguments(cls, item: object, model_id: str) -> None:
+        if _is_object_dict(item):
+            updated: Final = cls._collaboration_arguments_with_marker(item, model_id)
+            if updated is not None:
+                item.update(updated)
+            return
+        if isinstance(item, BaseModel):
+            item_data: Final = _JSON_OBJECT_ADAPTER.validate_python(item.model_dump(exclude_none=True))
+            updated_item: Final = cls._collaboration_arguments_with_marker(item_data, model_id)
+            if updated_item is not None:
+                item.__setattr__("arguments", updated_item["arguments"])
+
+    @classmethod
+    def get_collaboration_model_id_from_item(cls, item: Mapping[str, object]) -> str | None:
+        block_model: Final = next(
+            (
+                model_id
+                for block in cls._collaboration_blocks(item)
+                if (model_id := cls._block_model_id(block)) is not None
+            ),
+            None,
+        )
+        if block_model is not None:
+            return block_model
+        arguments: Final = item.get("arguments")
+        if not cls._is_collaboration_function_call(item) or not isinstance(arguments, str):
+            return None
+        try:
+            parsed: Final = _JSON_OBJECT_ADAPTER.validate_json(arguments)
+        except (TypeError, ValueError):
+            return None
+        message: Final = parsed.get("message")
+        if not isinstance(message, str):
+            return None
+        return cls.unwrap_encrypted_content_with_model_id(message)[0]
+
+    @staticmethod
+    def _collaboration_blocks(item: Mapping[str, object]) -> Iterator[object]:
+        for field in ("content", "output"):
+            if _is_object_sequence(parts := item.get(field)):
+                yield from parts
+
+    @classmethod
+    def _block_model_id(cls, block: object) -> str | None:
+        if not _is_object_dict(block) or block.get("type") != "encrypted_content":
+            return None
+        encrypted: Final = block.get("encrypted_content")
+        return cls.unwrap_encrypted_content_with_model_id(encrypted)[0] if isinstance(encrypted, str) else None
+
+    @classmethod
+    def _restore_collaboration_arguments(cls, item: Mapping[str, object]) -> str | None:
+        if not cls._is_collaboration_function_call(item):
+            return None
+        arguments: Final = item.get("arguments")
+        if not isinstance(arguments, str):
+            return None
+        try:
+            parsed: Final = _JSON_OBJECT_ADAPTER.validate_json(arguments)
+        except (TypeError, ValueError):
+            return None
+        message: Final = parsed.get("message")
+        if not isinstance(message, str):
+            return None
+        unwrapped: Final = cls.unwrap_encrypted_content_with_model_id(message)[1]
+        if unwrapped == message:
+            return None
+        parsed["message"] = unwrapped
+        return json.dumps(parsed, separators=(",", ":"))
+
+    @classmethod
+    def _restore_encrypted_content_block(cls, block: object) -> object:
+        if not _is_object_dict(block):
+            return block
+        encrypted_content: Final = block.get("encrypted_content")
+        if not isinstance(encrypted_content, str):
+            return block
+        unwrapped: Final = cls.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
+        return {**block, "encrypted_content": unwrapped} if unwrapped != encrypted_content else block
 
     @staticmethod
     def shape_prompt_managed_message_for_responses(message: object) -> object:
@@ -599,6 +710,7 @@ class ResponsesAPIRequestUtils:
             item: Final = attribute_or_none(event, "item")
             if not isinstance(item, BaseModel):
                 return event
+            ResponsesAPIRequestUtils.wrap_encrypted_collaboration_arguments(item, model_id)
             item_updates: Final = ResponsesAPIRequestUtils._affinity_item_updates(
                 attribute_or_none(item, "type"),
                 attribute_or_none(item, "id"),
@@ -621,10 +733,12 @@ class ResponsesAPIRequestUtils:
         event_type: Final = event.get("type")
         item: Final = event.get("item")
         if isinstance(event_type, str) and event_type in _OUTPUT_ITEM_EVENT_TYPES and _is_object_dict(item):
+            wrapped_item: Final = dict(item)
+            ResponsesAPIRequestUtils.wrap_encrypted_collaboration_arguments(wrapped_item, model_id)
             item_updates: Final = ResponsesAPIRequestUtils._affinity_item_updates(
-                item.get("type"), item.get("id"), item.get("encrypted_content"), model_id
+                wrapped_item.get("type"), wrapped_item.get("id"), wrapped_item.get("encrypted_content"), model_id
             )
-            return {**event, "item": {**item, **item_updates}} if item_updates else None
+            return {**event, "item": {**wrapped_item, **item_updates}} if wrapped_item != item or item_updates else None
         part: Final = event.get("part")
         encoded_item_id: Final = ResponsesAPIRequestUtils._reasoning_event_item_id(
             event_type, part.get("type") if _is_object_dict(part) else None, event.get("item_id"), model_id
@@ -709,6 +823,7 @@ class ResponsesAPIRequestUtils:
 
         for item in items:
             if _is_object_dict(item):
+                ResponsesAPIRequestUtils.wrap_encrypted_collaboration_arguments(item, model_id)
                 item.update(
                     ResponsesAPIRequestUtils._affinity_item_updates(
                         item.get("type"), item.get("id"), item.get("encrypted_content"), model_id
@@ -725,11 +840,38 @@ class ResponsesAPIRequestUtils:
                     setattr(item, key, value)
                 except AttributeError:
                     pass
+            ResponsesAPIRequestUtils.wrap_encrypted_collaboration_arguments(item, model_id)
 
         return response
 
     @staticmethod
-    def restore_encrypted_content_item_ids_in_input(request_input: _RequestInputT) -> _RequestInputT:
+    @overload
+    def restore_encrypted_content_item_ids_in_input(request_input: str) -> str: ...
+
+    @staticmethod
+    @overload
+    def restore_encrypted_content_item_ids_in_input(request_input: ResponseInputParam) -> ResponseInputParam: ...
+
+    @staticmethod
+    @overload
+    def restore_encrypted_content_item_ids_in_input(
+        request_input: str | ResponseInputParam,
+    ) -> str | ResponseInputParam: ...
+
+    @staticmethod
+    @overload
+    def restore_encrypted_content_item_ids_in_input(request_input: Sequence[object]) -> Sequence[object]: ...
+
+    @staticmethod
+    @overload
+    def restore_encrypted_content_item_ids_in_input(request_input: None) -> None: ...
+
+    @staticmethod
+    @overload
+    def restore_encrypted_content_item_ids_in_input(request_input: object) -> object: ...
+
+    @staticmethod
+    def restore_encrypted_content_item_ids_in_input(request_input: object) -> object:
         """Decode litellm-encoded item IDs in request input back to original IDs.
 
         Called before forwarding the request to the upstream provider so the
@@ -739,27 +881,34 @@ class ResponsesAPIRequestUtils:
         1. Items with encoded IDs (encitem_...)
         2. Items with wrapped encrypted_content (litellm_enc:...)
         """
-        if not isinstance(request_input, list):
+        if not _is_object_sequence(request_input):
             return request_input
 
-        for item in request_input:
-            if isinstance(item, dict):
-                item_id = item.get("id")
-                if item_id and isinstance(item_id, str):
-                    decoded = ResponsesAPIRequestUtils.decode_encrypted_item_id(item_id)
-                    if decoded:
-                        item["id"] = decoded["item_id"]
+        return [ResponsesAPIRequestUtils._restore_input_item(item) for item in request_input]
 
-                encrypted_content = item.get("encrypted_content")
-                if encrypted_content and isinstance(encrypted_content, str):
-                    (
-                        _,
-                        unwrapped,
-                    ) = ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)
-                    if unwrapped != encrypted_content:
-                        item["encrypted_content"] = unwrapped
-
-        return request_input
+    @classmethod
+    def _restore_input_item(cls, item: object) -> object:
+        if not _is_object_dict(item):
+            return item
+        item_id: Final = item.get("id")
+        decoded: Final = cls.decode_encrypted_item_id(item_id) if isinstance(item_id, str) and item_id else None
+        encrypted: Final = item.get("encrypted_content")
+        unwrapped: Final = (
+            cls.unwrap_encrypted_content_with_model_id(encrypted)[1] if isinstance(encrypted, str) else None
+        )
+        arguments: Final = cls._restore_collaboration_arguments(item)
+        restored: Final = {
+            key: [cls._restore_encrypted_content_block(block) for block in value]
+            if key in ("content", "output") and _is_object_sequence(value)
+            else value
+            for key, value in item.items()
+        }
+        return {
+            **restored,
+            **({"id": decoded["item_id"]} if decoded else {}),
+            **({"encrypted_content": unwrapped} if unwrapped is not None else {}),
+            **({"arguments": arguments} if arguments is not None else {}),
+        }
 
     _restore_encrypted_content_item_ids_in_input = restore_encrypted_content_item_ids_in_input
 
