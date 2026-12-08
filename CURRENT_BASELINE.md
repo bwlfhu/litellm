@@ -1,17 +1,15 @@
 # Current Production Baseline
 
-2026-12-01 已部署官方稳定版 LiteLLM `v1.111.1`，运行时代码提交为 `c5862da527ae85ef16a5807f546638b0bad13c4a`
+2026-12-08 已部署官方稳定版 LiteLLM `v1.112.3`。官方 tag 为 `33a09e37dae57e9d8e4ef9e709a4cfb31c41d333`，定制运行时代码为 `67ba7969f83b42d4a5e64cdbbe01fb48154b749a`
 
-镜像为 `registry.allcam.org/litellm/litellm:v1.111.1-custom.c5862da527a`，固定 digest 为 `sha256:917101f05237b3b3dc76225b25685dbc4735f13d362ae80a21ee6cccdd498045`
+镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.67ba7969f83`，固定 digest 为 `sha256:12e4e99d43f9540478b81513998c001404ffa318c9254177b86183745d8b3c5d`
 
-生产 Helm release 为 `litellm`，revision `65`，沿用 `litellm-helm 1.91.1`。4 个副本均 Ready，发布验收时零重启，各 Pod 的 17 个定制 Python 文件哈希与运行时提交一致
+生产 Helm release 为 `litellm`，revision `66`，沿用 `litellm-helm 1.91.1`。4 个副本均 Ready，验收时零重启，17 个定制 Python 文件哈希逐 Pod 匹配。配置、凭据、模型部署和路由策略沿用发布前实际值
 
-以官方 release tree 为基线，移除了部署级 DeepSeek 协议覆盖。官方 DeepSeek 模块保持与该 tag 一致。保留路由统计、模型状态、Responses 协作与部署绑定、流式失败计费、上下文声明、断连预算释放和指定上游的 Anthropic thinking 参数兼容
+保留路由统计、模型状态、Responses 协作与部署绑定、流式失败计费、上下文声明、断连预算释放和指定上游的 Anthropic thinking 参数兼容。Gemini 使用官方实现，没有增加提供方补丁
 
-日志优化使用官方 metadata 裁剪和会话分页实现，继续排除 `usage_object`、`additional_usage_values`。数据库有 252 项成功迁移，无失败迁移和无效索引。迁移由独立 Job 执行，应用保持 `DISABLE_SCHEMA_UPDATE=true`
+数据库有 265 项成功迁移，无失败迁移和无效索引，校验和与完整恢复的隔离库一致。348 个 key、82 个模型和 4 个团队的身份指纹未变。迁移由独立 Job 执行，应用保持 `DISABLE_SCHEMA_UPDATE=true`
 
-发布验收包括逐 Pod 真实 Chat 请求、Messages、Responses、流式结束帧、工具往返、协作函数、正向费用、统计接口和浏览器 Logs 页面。部署后的观察不能代表长期稳定性
+Neon 的 `xhigh` 本地校验和 `thinkingLevel=xhigh` 映射已支持。实际请求仍受上游网关 500 阻断，直连上游时不传思考参数、传 `high` 或 `xhigh` 均返回相同错误，尚未取得 Neon 成功生成的证据
 
-详细配置调整、验证证据、已知限制和回退方法见 [生产发布记录](docs/upgrades/v1.111.1/PRODUCTION_RELEASE.zh-CN.md)
-
-2026-12-01 四个 Gemini 4 部署已切换为 Google AI Studio 原生协议，模型组、部署 ID 和凭据保留，验证和费用入库结果见 [Gemini 4 协议切换记录](docs/upgrades/v1.111.1/GEMINI4_PROTOCOL_SWITCH.zh-CN.md)
+Chat、Messages、Responses、三种流式结束帧、工具往返、正向费用、统计接口和浏览器 Logs 页面均已验证。详情、限制和回退方法见 [生产发布记录](docs/upgrades/v1.112.3/PRODUCTION_RELEASE.zh-CN.md)

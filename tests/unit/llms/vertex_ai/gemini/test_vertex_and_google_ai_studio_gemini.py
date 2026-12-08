@@ -9911,7 +9911,17 @@ def test_invalid_reasoning_effort_surfaces_as_400_through_completion(custom_llm_
     assert not isinstance(exc_info.value, litellm.APIConnectionError)
 
 
-@pytest.mark.parametrize("model", ["gemini-4-hydrogen", "gemini/gemini-4-hydrogen", "vertex_ai/gemini-4-hydrogen"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-4-hydrogen",
+        "gemini/gemini-4-hydrogen",
+        "vertex_ai/gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini/gemini-4-neon",
+        "vertex_ai/gemini-4-neon",
+    ],
+)
 def test_xhigh_reasoning_effort_maps_to_the_xhigh_thinking_level_for_a_model_that_supports_it(
     model: str, local_model_cost_map: None
 ) -> None:
