@@ -5,6 +5,7 @@ import asyncio
 import copy
 import datetime
 import functools
+import itertools
 import json
 import math
 import os
@@ -21,13 +22,13 @@ from dataclasses import dataclass
 from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
-from types import MappingProxyType, TracebackType
+from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from httpx import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
 from openai import Stream as OpenAIStream
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
@@ -59,6 +60,7 @@ from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     INTERNAL_CALLBACK_NAMES,
     KUBERNETES_POD_ROUTING_KEY,
+    LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
@@ -104,6 +106,7 @@ from litellm.integrations.custom_logger_v2.legacy import (
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.manifest import LegacyBinding
 from litellm.integrations.custom_logger_v2.outcomes import Patch
+from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.integrations.deepeval.deepeval import DeepEvalLogger
 from litellm.integrations.langtrace import langtrace_trace_endpoint
@@ -124,6 +127,7 @@ from litellm.litellm_core_utils.classifier_logging import (
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
+    claude_subscription_usage,
     decoded_json_object,
     finite_cost,
     get_parent_otel_span_from_kwargs,
@@ -187,6 +191,7 @@ from litellm.litellm_core_utils.redact_messages import (
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
     redacted_response_obj_for_custom_logger,
+    redacted_standard_logging_payload,
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.served_output_texts import (
@@ -194,6 +199,11 @@ from litellm.litellm_core_utils.served_output_texts import (
     overlay_served_output_texts,
 )
 from litellm.litellm_core_utils.thread_pool_executor import executor
+from litellm.litellm_core_utils.tool_fields import (
+    BRIDGED_TOOL_NAMES_KWARG,
+    BridgedToolNames,
+    with_renamed_tool_calls,
+)
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
@@ -390,7 +400,13 @@ else:
 _in_memory_loggers: Final[list[CustomLogger]] = []
 
 _STANDARD_LOGGING_METADATA_RESOLVED_KEYS: Final[frozenset[str]] = frozenset(
-    ("used_client_oauth_token", "usage_object", KUBERNETES_POD_ROUTING_KEY, "is_silent_experiment")
+    (
+        "used_client_oauth_token",
+        "claude_subscription_usage",
+        "usage_object",
+        KUBERNETES_POD_ROUTING_KEY,
+        "is_silent_experiment",
+    )
 )
 _STANDARD_LOGGING_METADATA_KEYS: Final[frozenset[str]] = (
     frozenset(StandardLoggingMetadata.__annotations__.keys()) - _STANDARD_LOGGING_METADATA_RESOLVED_KEYS
@@ -424,6 +440,11 @@ def _get_provider_request_id(original_exception: Exception) -> str | None:
 
 # Cache custom pricing keys as frozenset for O(1) lookups instead of looping through 49 keys
 _CUSTOM_PRICING_KEYS: Final[frozenset[str]] = frozenset(CustomPricingLiteLLMParams.model_fields.keys())
+_CLIENT_DISCONNECTED_ERROR_INFORMATION: Final[StandardLoggingPayloadErrorInformation] = {
+    "error_code": str(LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED),
+    "error_message": "Client disconnected the request",
+    "error_class": "ClientDisconnected",
+}
 _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
@@ -463,6 +484,44 @@ last_fetched_at_keys: Final = None
 
 ####
 in_memory_dynamic_logger_cache: Final = DynamicLoggingCache()
+
+_ORIGINAL_RESPONSE_NOT_RETAINED: Final = '{"litellm_note":"raw response not retained"}'
+_ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry", "wandb"})
+_FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
+
+
+def _attribute_defined_on(owner: object, name: str) -> object:
+    return getattr(owner, "__dict__", {}).get(name)
+
+
+def _is_first_party_module_name(module_name: str) -> bool:
+    return module_name.partition(".")[0] in _FIRST_PARTY_PACKAGES
+
+
+def _is_defined_by_litellm(definition: object) -> bool:
+    module_name: Final = getattr(definition, "__module__", None)
+    qualname: Final = getattr(definition, "__qualname__", None)
+    if not isinstance(module_name, str) or not isinstance(qualname, str):
+        return False
+    if not _is_first_party_module_name(module_name):
+        return False
+    return functools.reduce(_attribute_defined_on, qualname.split("."), sys.modules.get(module_name)) is definition
+
+
+def _callback_definition(owner: object) -> object:
+    if isinstance(owner, RustLogger) and _is_first_party_module_name(type(owner).__module__):
+        return RustLogger
+    return owner if isinstance(owner, FunctionType | type) else type(owner)
+
+
+def _callback_may_read_original_response(callback: object) -> bool:
+    if isinstance(callback, str):
+        return callback in _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES
+    owner: Final = callback.__self__ if isinstance(callback, MethodType) else callback
+    if type(owner) is CustomLogger or not _is_defined_by_litellm(_callback_definition(owner)):
+        return True
+    return getattr(owner, "reads_original_response", False) is True
+
 
 # Cached lazy import for PrometheusLogger
 # Module-level cache to avoid repeated imports while preserving memory benefits
@@ -630,7 +689,12 @@ def resolve_vertex_location_for_cost(
 def _resolve_mantle_region_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
+    model: str | None = None,
 ) -> str | None:
+    if custom_llm_provider == "bedrock" and model is not None and model.removeprefix("bedrock/").startswith("mantle/"):
+        from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+        return BaseAWSLLM().get_aws_region_name(dict(litellm_params or MappingProxyType({})), model=model)
     if custom_llm_provider != "bedrock_mantle":
         return None
     from litellm.llms.bedrock_mantle.common_utils import resolve_mantle_region
@@ -643,7 +707,9 @@ _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _SERVED_ANTHROPIC_BODY: Final = TypeAdapter(dict[str, object])
 _GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
 _REDACTED_RESULT: Final = TypeAdapter(object)
-_LoggedResponse: Final = TypeVar("_LoggedResponse")
+_DECODED_BODY: Final = TypeAdapter(object)
+_LoggedResponse = TypeVar("_LoggedResponse")
+_LoggedMessages = TypeVar("_LoggedMessages")
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 
 
@@ -758,6 +824,22 @@ class _MetadataUpdate(Protocol):
 
 class _ExceptionHeaders(Protocol):
     headers: object
+
+
+class _McpStructuredResult(Protocol):
+    structured_content: object
+    is_error: bool
+
+
+class _ColdStorageS3Logger(Protocol):
+    s3_path: str | None
+
+
+def _failure_callback_mapping(value: object) -> Mapping[str, object]:
+    try:
+        return _LITELLM_PARAMS.validate_python(value or {})
+    except ValidationError:
+        return {}
 
 
 def _callback_control_params(litellm_params: object) -> dict[str, object]:
@@ -900,6 +982,7 @@ class _SyncSuccessRun:
 class _McpToolCallRun:
     kwargs: dict[str, object]  # mutable-ok: forwarded unchanged to legacy hooks that take a dict
     response_obj: "CallToolResult"
+    structured_result: _McpStructuredResult
     start_time: datetime.datetime
     end_time: datetime.datetime
     hidden_params: "HiddenParams"
@@ -979,6 +1062,7 @@ class Logging(LiteLLMLoggingBaseClass):
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
     _on_failure_payload_built: "Callable[[], None] | None" = None
+    _telemetry_failure_logged_attempt: object = None
     _active_failure_handlers: int = 0
     _failure_exception_ref: weakref.ref[Exception] | None = None
     v2_scope: RequestScope | None = None
@@ -1021,6 +1105,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def _model_call_details_view(self) -> Mapping[str, object]:
         return self.model_call_details
 
+    @property
+    def _litellm_params_view(self) -> Mapping[str, object]:
+        params: Final[object] = self.litellm_params
+        return params if is_str_keyed_dict(params) else {}
+
     def __init__(
         self,
         model: str,
@@ -1062,6 +1151,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.message_copy_duration_ms: float = (time.time() - _copy_start) * 1000
         self.callback_duration_ms: float = 0.0
         self.stream = stream
+        self.passthrough_model_parameters: Mapping[str, object] | None = None
+        self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
@@ -1143,6 +1234,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.client_facing_stream_model: str | None = None
         self.client_facing_response_id: str | None = None
         self.bridged_chat_request: BridgedChatRequest | None = None
+        self.bridged_tool_names: Mapping[str, str] = {}
         self.zero_cost_warned: bool = False
         self.llm_caching_handler: LLMCachingHandler | None = None
 
@@ -1410,7 +1502,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
         return _initialize_standard_callback_dynamic_params(kwargs)
 
-    def initialize_standard_built_in_tools_params(self, kwargs: dict | None = None) -> StandardBuiltInToolsParams:
+    def initialize_standard_built_in_tools_params(
+        self, kwargs: Mapping[str, object] | None = None
+    ) -> StandardBuiltInToolsParams:
         """
         Initialize the standard built-in tools params from the kwargs
 
@@ -1455,7 +1549,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         return next((provider for provider in candidates if isinstance(provider, str) and provider), None)
 
-    def _routed_deployment_model(self) -> str | None:
+    def routed_deployment_model(self) -> str | None:
         litellm_params: Final = self._model_call_details_view.get("litellm_params")
         metadata: Final = (
             StandardLoggingPayloadSetup.merge_litellm_metadata(_LITELLM_PARAMS.validate_python(litellm_params))
@@ -1475,7 +1569,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         candidates: Final = (
             (self.model_call_details or {}).get("model") if hasattr(self, "model_call_details") else None,
-            self.litellm_params.get("model") if hasattr(self, "litellm_params") else None,
+            self._litellm_params_view.get("model") if hasattr(self, "litellm_params") else None,
             self.model,
         )
         return next((candidate for candidate in candidates if isinstance(candidate, str) and candidate), None)
@@ -1492,9 +1586,11 @@ class Logging(LiteLLMLoggingBaseClass):
         litellm_params: dict,
         optional_params: dict,
         model: str | None = None,
-        user: str | None = None,
+        user: object = None,
         **additional_params,
     ):
+        logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
+        params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
         if model is not None:
             self.model = model
@@ -1503,6 +1599,8 @@ class Logging(LiteLLMLoggingBaseClass):
             **self.litellm_params,
             **scrub_sensitive_keys_in_metadata(litellm_params),
         }
+        if params_provider is not None and _text(self._litellm_params_view.get("custom_llm_provider")) is None:
+            self.litellm_params["custom_llm_provider"] = params_provider
         self.litellm_request_debug = litellm_params.get("litellm_request_debug", False)
         self.logger_fn = litellm_params.get("logger_fn", None)
         self.model_call_details.update(
@@ -1522,6 +1620,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 **additional_params,
             }
         )
+        self._copy_logged_provider_to_litellm_params(logged_provider)
+        self._log_bridged_tool_names()
 
         ## check if stream options is set ##  - used by CustomStreamWrapper for easy instrumentation
         if "stream_options" in additional_params:
@@ -1533,6 +1633,18 @@ class Logging(LiteLLMLoggingBaseClass):
         if "custom_llm_provider" in self.model_call_details:
             self.custom_llm_provider = self.model_call_details["custom_llm_provider"]
 
+    def _copy_logged_provider_to_litellm_params(self, previous_provider: str | None = None) -> None:
+        provider: Final = _text(self.model_call_details.get("custom_llm_provider")) or previous_provider
+        if provider is None:
+            return
+        self.model_call_details["custom_llm_provider"] = provider
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_str_keyed_dict(logged_params):
+            return
+        self.litellm_params["custom_llm_provider"] = provider
+        if logged_params is not self.litellm_params:
+            self.model_call_details["litellm_params"] = {**logged_params, "custom_llm_provider": provider}
+
     def record_agentic_loop_params(self, params: AgenticLoopParams) -> None:
         self.model_call_details["agentic_loop_params"] = params
 
@@ -1540,6 +1652,22 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout = timeout
         self.litellm_params["timeout"] = timeout
         self.model_call_details["litellm_params"] = self.litellm_params
+
+    def record_client_disconnect(self) -> None:
+        litellm_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_str_keyed_dict(litellm_params):
+            return
+        request_metadata: Final = tuple(
+            (key, metadata)
+            for key in ("metadata", "litellm_metadata")
+            if is_str_keyed_dict(metadata := litellm_params.get(key))
+        )
+        for key, existing in request_metadata or (("metadata", {}),):
+            litellm_params[key] = {
+                **existing,
+                "client_disconnected": True,
+                "error_information": dict(_CLIENT_DISCONNECTED_ERROR_INFORMATION),
+            }
 
     def update_from_kwargs(
         self,
@@ -1657,7 +1785,8 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_version: int | None = None,
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: marker stamped into live request kwargs
         injected_for_every_deployment: bool = False,
-    ) -> tuple[str, list[AllMessageValues], dict]:
+        template_applied: bool = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 
         custom_logger: Final = prompt_management_logger or self.get_custom_logger_for_prompt_management(
@@ -1666,6 +1795,7 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_id=prompt_id,
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
+            template_applied=template_applied,
         )
 
         if custom_logger:
@@ -1708,7 +1838,7 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_version: int | None = None,
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: marker stamped into live request kwargs
         injected_for_every_deployment: bool = False,
-    ) -> tuple[str, list[AllMessageValues], dict]:
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 
         custom_logger: Final = prompt_management_logger or self.get_custom_logger_for_prompt_management(
@@ -1811,6 +1941,7 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_id: str | None = None,
         prompt_spec: PromptSpec | None = None,
         dynamic_callback_params: StandardCallbackDynamicParams | None = None,
+        template_applied: bool = False,
     ) -> CustomLogger | None:
         """
         Get a custom logger for prompt management based on model name or available callbacks.
@@ -1821,10 +1952,57 @@ class Logging(LiteLLMLoggingBaseClass):
             tools: Optional tools passed to the completion call
             prompt_id: Optional prompt ID to auto-detect which system owns this prompt
             dynamic_callback_params: Dynamic callback parameters for should_run_prompt_management checks
+            template_applied: An earlier layer of this request already applied its prompt template, so only the
+                cache control and vector store passes may still run
 
         Returns:
             A CustomLogger instance if one is found, None otherwise
         """
+        if (
+            not template_applied
+            and (
+                template_logger := self._get_custom_logger_for_prompt_template(
+                    model=model,
+                    prompt_id=prompt_id,
+                    prompt_spec=prompt_spec,
+                    dynamic_callback_params=dynamic_callback_params,
+                )
+            )
+            is not None
+        ):
+            return template_logger
+
+        if (
+            anthropic_cache_control_logger
+            := AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(non_default_params)
+        ):
+            self.model_call_details["prompt_integration"] = anthropic_cache_control_logger.__class__.__name__
+            return anthropic_cache_control_logger
+
+        #########################################################
+        # Vector Store / Knowledge Base hooks
+        #########################################################
+        if litellm.vector_store_registry is not None:
+            vector_store_custom_logger: Final = _init_custom_logger_compatible_class(
+                logging_integration="vector_store_pre_call_hook",
+                internal_usage_cache=None,
+                llm_router=None,
+            )
+            self.model_call_details["prompt_integration"] = vector_store_custom_logger.__class__.__name__
+            # Add to global callbacks so post-call hooks are invoked
+            if vector_store_custom_logger and vector_store_custom_logger not in litellm.callbacks:
+                litellm.logging_callback_manager.add_litellm_callback(vector_store_custom_logger)
+            return vector_store_custom_logger
+
+        return None
+
+    def _get_custom_logger_for_prompt_template(
+        self,
+        model: str,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams | None,
+    ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
         for callback_name in litellm._known_custom_logger_compatible_callbacks:
@@ -1862,28 +2040,6 @@ class Logging(LiteLLMLoggingBaseClass):
                 continue
             self.model_call_details["prompt_integration"] = logger.__class__.__name__
             return logger
-
-        if (
-            anthropic_cache_control_logger
-            := AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(non_default_params)
-        ):
-            self.model_call_details["prompt_integration"] = anthropic_cache_control_logger.__class__.__name__
-            return anthropic_cache_control_logger
-
-        #########################################################
-        # Vector Store / Knowledge Base hooks
-        #########################################################
-        if litellm.vector_store_registry is not None:
-            vector_store_custom_logger: Final = _init_custom_logger_compatible_class(
-                logging_integration="vector_store_pre_call_hook",
-                internal_usage_cache=None,
-                llm_router=None,
-            )
-            self.model_call_details["prompt_integration"] = vector_store_custom_logger.__class__.__name__
-            # Add to global callbacks so post-call hooks are invoked
-            if vector_store_custom_logger and vector_store_custom_logger not in litellm.callbacks:
-                litellm.logging_callback_manager.add_litellm_callback(vector_store_custom_logger)
-            return vector_store_custom_logger
 
         return None
 
@@ -2056,7 +2212,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     model=model,
                     messages=messages,
                     end_user=self._model_call_details_view.get("user", "default"),
-                    litellm_call_id=self.litellm_params["litellm_call_id"],
+                    litellm_call_id=self._litellm_params_view["litellm_call_id"],
                     print_verbose=print_verbose,
                 )
             elif callback == "sentry" and add_breadcrumb:
@@ -2169,7 +2325,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def post_call(self, original_response, input=None, api_key=None, additional_args={}):
         # Log the exact result from the LLM API, for streaming - log the type of response received
         if isinstance(original_response, dict):
-            original_response = json.dumps(original_response, default=str)
+            original_response = (
+                json.dumps(original_response, default=str)
+                if self._original_response_may_be_read()
+                else _ORIGINAL_RESPONSE_NOT_RETAINED
+            )
         try:
             self.model_call_details["input"] = input
             self.model_call_details["api_key"] = api_key
@@ -2185,9 +2345,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
             callattr: Final = verbose_logger.warning if attr == "warning" else verbose_logger.debug
             callattr(
-                "RAW RESPONSE:\n{}\n\n".format(
-                    self._model_call_details_view.get("original_response", self._model_call_details_view)
-                )
+                "RAW RESPONSE:\n%s\n\n",
+                self._model_call_details_view.get("original_response", self._model_call_details_view),
             )
             if getattr(self, "logger_fn", None) and callable(self.logger_fn):
                 try:
@@ -2212,6 +2371,33 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         except Exception as e:
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
+
+    def _original_response_may_be_read(self) -> bool:
+        return (
+            callable(getattr(self, "logger_fn", None))
+            or self.litellm_request_debug
+            or is_debugging_on()
+            or litellm.set_verbose is True
+            or self._callbacks_may_read_original_response()
+        )
+
+    def _callbacks_may_read_original_response(self) -> bool:
+        try:
+            return any(
+                _callback_may_read_original_response(callback)
+                for callback in itertools.chain(
+                    litellm.logging_callback_manager.get_all_callbacks(),
+                    litellm.input_callback,
+                    litellm._async_input_callback,  # pyright: ignore[reportPrivateUsage]  # no public accessor
+                    self.dynamic_input_callbacks or (),
+                    self.dynamic_success_callbacks or (),
+                    self.dynamic_async_success_callbacks or (),
+                    self.dynamic_failure_callbacks or (),
+                    self.dynamic_async_failure_callbacks or (),
+                )
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return True
 
     def _log_provider_response_received(self, callback: object, _kwargs: object) -> None:
         try:
@@ -2258,6 +2444,7 @@ class Logging(LiteLLMLoggingBaseClass):
         run: Final = _McpToolCallRun(
             kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # kwargs arrives as a bare dict
             response_obj=response_obj,
+            structured_result=response_obj,
             start_time=start_time,
             end_time=end_time,
             hidden_params=HiddenParams(),
@@ -2278,25 +2465,27 @@ class Logging(LiteLLMLoggingBaseClass):
 
     async def _post_mcp_tool_call_one(self, run: "_McpToolCallRun", callback: CustomLogger) -> None:
         response_obj: Final = run.response_obj
+        structured_result: Final = run.structured_result
         try:
             original_content: Final = copy.deepcopy(response_obj.content)
-            original_structured_content: Final = copy.deepcopy(response_obj.structured_content)
+            original_structured_content: Final = copy.deepcopy(structured_result.structured_content)
             callback_response: Final = MCPPostCallResponseObject(
                 mcp_tool_call_response=copy.deepcopy(original_content), hidden_params=run.hidden_params
             )
             hook_content: Final = await self._post_mcp_tool_call_content(run, callback, callback_response)
-            structured_replacement_matches: Final = response_obj.structured_content != original_structured_content and (
-                hook_content is None or hook_content == original_content or response_obj.content == hook_content
+            structured_replacement_matches: Final = (
+                structured_result.structured_content != original_structured_content
+                and (hook_content is None or hook_content == original_content or response_obj.content == hook_content)
             )
             if hook_content is not None and hook_content != original_content:
                 response_obj.content[:] = hook_content
             if (
                 response_obj.content != original_content
-                and response_obj.structured_content is not None
+                and structured_result.structured_content is not None
                 and not structured_replacement_matches
             ):
-                response_obj.structured_content = None
-                response_obj.is_error = True
+                structured_result.structured_content = None
+                structured_result.is_error = True
         except Exception as e:
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
 
@@ -2448,6 +2637,16 @@ class Logging(LiteLLMLoggingBaseClass):
         if resolved_cache_hit is True:
             return 0.0
 
+        subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
+        if subscription_usage is not None and not subscription_usage["is_overage"]:
+            self.cost_breakdown = None
+            subscription_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
+            return (
+                subscription_additional_cost
+                if isinstance(subscription_additional_cost, (int, float)) and subscription_additional_cost > 0
+                else 0.0
+            )
+
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
             return None
 
@@ -2535,7 +2734,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "pricing_provider": self.get_router_pricing_provider(),
                 "litellm_logging_obj": self,
                 "data_residency": (
-                    self.litellm_params.get("data_residency")
+                    self._litellm_params_view.get("data_residency")
                     if hasattr(self, "litellm_params") and self.litellm_params
                     else None
                 ),
@@ -2548,6 +2747,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "region_name": _resolve_mantle_region_for_cost(
                     custom_llm_provider=cost_custom_llm_provider,
                     litellm_params=self.model_call_details.get("litellm_params"),
+                    model=model_value,
                 ),
             }
         except Exception as e:  # error creating kwargs for cost calculation
@@ -2625,15 +2825,20 @@ class Logging(LiteLLMLoggingBaseClass):
     def _price_without_recording(
         self, result: object, *, cache_hit: bool | None, ignore_stamped_cost: bool
     ) -> UncachedPrice:
+        with self.pricing_left_unrecorded():
+            cost: Final = self.response_cost_calculator(
+                result=result, cache_hit=cache_hit, ignore_stamped_cost=ignore_stamped_cost
+            )
+            return UncachedPrice(cost=cost, cost_breakdown=self.cost_breakdown)
+
+    @contextmanager
+    def pricing_left_unrecorded(self) -> Generator[None]:
         previous_cost_breakdown: Final = self.cost_breakdown
         previous_billed_token_rates: Final = self.billed_token_rates
         debug_key: Final = "response_cost_failure_debug_information"
         previous_failure_debug_info: Final = self.model_call_details.get(debug_key)
         try:
-            cost: Final = self.response_cost_calculator(
-                result=result, cache_hit=cache_hit, ignore_stamped_cost=ignore_stamped_cost
-            )
-            return UncachedPrice(cost=cost, cost_breakdown=self.cost_breakdown)
+            yield
         finally:
             self.cost_breakdown = previous_cost_breakdown
             self.billed_token_rates = previous_billed_token_rates
@@ -2700,6 +2905,7 @@ class Logging(LiteLLMLoggingBaseClass):
             region_name=_resolve_mantle_region_for_cost(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=self.model_call_details.get("litellm_params"),
+                model=model,
             ),
             litellm_logging_obj=self,
         )
@@ -2739,6 +2945,7 @@ class Logging(LiteLLMLoggingBaseClass):
             region_name=_resolve_mantle_region_for_cost(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=self.model_call_details.get("litellm_params"),
+                model=self.model,
             ),
             litellm_logging_obj=self,
         )
@@ -3056,6 +3263,75 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
+    def failure_callbacks_blocked_for_attempt(self) -> bool:
+        current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
+        logged_marker: Final = self._model_call_details_view.get("async_failure_logged_attempt")
+        return self._model_call_details_view.get("has_logged_async_failure", False) is True and not same_attempt_marker(
+            current_marker, logged_marker
+        )
+
+    async def _log_failed_attempt(
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        start_time: datetime.datetime | None,
+        end_time: datetime.datetime | None,
+    ) -> None:
+        marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
+        if not self.failure_callbacks_blocked_for_attempt() or same_attempt_marker(
+            marker, self._telemetry_failure_logged_attempt
+        ):
+            return
+        self._telemetry_failure_logged_attempt = marker
+        callbacks: Final = tuple(
+            callback
+            for callback in self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+                global_callbacks=litellm._async_failure_callback,  # pyright: ignore[reportPrivateUsage]  # Existing registry has no public accessor
+            )
+            if isinstance(callback, CustomLogger) and callback.logs_every_failed_attempt
+        )
+        if not callbacks:
+            return
+        attempt: Final = self.attempt_scoped_copy()
+        attempt.model_call_details.pop("standard_logging_object", None)
+        attempt.model_call_details.pop(FAILED_PROMPT_TOKEN_ESTIMATE_KEY, None)
+        params: Final = _failure_callback_mapping(self._model_call_details_view.get("litellm_params"))
+        metadata: Final = _failure_callback_mapping(params.get("metadata"))
+        internal: Final = _failure_callback_mapping(metadata.get("_otel_internal"))
+        spans_logged: Final[object] = internal.get("spans_logged") or {}
+        attempt.model_call_details["litellm_params"] = {
+            **params,
+            "metadata": {
+                **metadata,
+                "_otel_internal": {**internal, "spans_logged": copy.copy(spans_logged)},
+            },
+        }
+        attempt.litellm_params = attempt.model_call_details["litellm_params"]
+        attempt_start_time: Final = (
+            marker if start_time is None and isinstance(marker, datetime.datetime) else start_time
+        )
+        with attempt._failure_logging_context():
+            attempt_start, attempt_end = attempt._failure_handler_helper_fn(
+                exception, traceback_exception, attempt_start_time, end_time, estimate_prompt_tokens=False
+            )
+            if attempt._should_estimate_failed_prompt():
+                attempt.model_call_details[
+                    FAILED_PROMPT_TOKEN_ESTIMATE_KEY
+                ] = await attempt._offloaded_prompt_token_estimate()
+            for callback in callbacks:
+                try:
+                    if not attempt.should_run_callback(callback, params, "async_failure_handler"):
+                        continue
+                    await callback.async_log_failed_attempt(
+                        kwargs=attempt.model_call_details,
+                        start_time=attempt_start,
+                        end_time=attempt_end,
+                    )
+                except Exception:  # noqa: BLE001  # Third-party callbacks must not fail the request
+                    verbose_logger.exception("LiteLLM.LoggingError: failed attempt callback %s", callback)
+                    attempt._handle_callback_failure(callback=callback)
+
     def guardrail_scoped_copy(self) -> "Logging":
         request_params: Final = _LITELLM_PARAMS.validate_python(
             self.litellm_params or {}  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
@@ -3314,6 +3590,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled = True
         return True
 
+    def claim_sync_success_log(self) -> bool:
+        if self.stream:
+            return True
+        if self._sync_success_scheduled:
+            return False
+        self._sync_success_scheduled = True
+        return True
+
     def mark_logging_complete(
         self,
         event_type: Literal["async_success", "sync_success", "async_failure", "sync_failure"],
@@ -3345,7 +3629,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if request_params.get("no-log", False) is True:
             # proxy cost tracking cal backs should run
 
-            if not (isinstance(callback, CustomLogger) and "_PROXY_" in callback.__class__.__name__):
+            if not (
+                isinstance(callback, CustomLogger)
+                and (callback.runs_on_no_log_requests or "_PROXY_" in callback.__class__.__name__)
+            ):
                 verbose_logger.debug("no-log request, skipping logging for %s event", event_hook)
                 return False
 
@@ -3434,7 +3721,7 @@ class Logging(LiteLLMLoggingBaseClass):
         elif self.call_type == CallTypes.aresponses_websocket.value and isinstance(result, list):  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
             logging_result = ResponsesWebSocketTokenUsageProcessor.create_logging_object(
                 results=result,  # pyright: ignore[reportUnknownArgumentType]  # raw event dicts from the WS stream
-                litellm_model_name=self._routed_deployment_model(),
+                litellm_model_name=self.routed_deployment_model(),
             )
 
         elif self.relays_llm_passthrough and isinstance(result, Response):
@@ -3612,7 +3899,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 call_type=call_type,
                 route=route if isinstance(route, str) else None,
                 stream=self.stream is True,
-                synchronous=call_type in _SYNC_CALL_TYPES
+                synchronous=self.v2_scope is None
+                and call_type in _SYNC_CALL_TYPES
                 and self.is_sync_litellm_request(require_attributes(params, _ParamsLookup, "get")),
                 internal_origin=v2_derive.call_internal_origin(args),
             ),
@@ -3694,18 +3982,25 @@ class Logging(LiteLLMLoggingBaseClass):
             return response
         return response.model_copy(update={"model": model})
 
-    def _as_served_chat_response(self, response: _LoggedResponse) -> _LoggedResponse | ModelResponse:
+    def _with_full_tool_names(self, response: _LoggedResponse) -> _LoggedResponse | ModelResponse | ModelResponseStream:
+        if not isinstance(response, ModelResponse | ModelResponseStream):
+            return response
+        return with_renamed_tool_calls(response, self.bridged_tool_names)
+
+    def _as_served_chat_response(
+        self, response: _LoggedResponse
+    ) -> _LoggedResponse | ModelResponse | ModelResponseStream:
         request: Final = self.bridged_chat_request
         if request is None or not isinstance(response, ResponsesAPIResponse):
-            return response
+            return self._with_full_tool_names(response)
         return self._bridged_chat_response(response, request)
 
     def _as_served_response(
         self, response: _LoggedResponse
-    ) -> _LoggedResponse | ModelResponse | TextCompletionResponse:
+    ) -> _LoggedResponse | ModelResponse | ModelResponseStream | TextCompletionResponse:
         request: Final = self.bridged_chat_request
         if request is None or not isinstance(response, ResponsesAPIResponse):
-            return response
+            return self._with_full_tool_names(response)
         served: Final = self._bridged_chat_response(response, request)
         if self.call_type not in (CallTypes.text_completion.value, CallTypes.atext_completion.value):  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
             return served
@@ -3781,6 +4076,7 @@ class Logging(LiteLLMLoggingBaseClass):
         publish_logging_payload: bool,
     ) -> tuple[datetime.datetime, datetime.datetime, object, StandardLoggingPayload | None]:
         try:
+            self._copy_logged_provider_to_litellm_params()
             if start_time is None:
                 start_time = self.start_time
             if end_time is None:
@@ -4250,7 +4546,7 @@ class Logging(LiteLLMLoggingBaseClass):
             include_v2: Final = not for_async_request and not (
                 bool(self.stream) and complete_streaming_response is None
             )
-            prepared: Final = _LogHookRun(details=call_details, result=result)
+            prepared: Final = _LogHookRun(details=call_details, result=self._with_full_tool_names(result))
             _run_callbacks_sync(
                 Hook.log_prepare,
                 hook_callbacks,
@@ -4907,7 +5203,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         hook_callbacks: Final = tuple(dict.fromkeys((*callbacks, *delivery_callbacks)))
         include_v2: Final = self.stream is not True or delivers_final_stream_log
-        prepared: Final = _LogHookRun(details=self.model_call_details, result=result)
+        prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
             Hook.log_prepare,
             hook_callbacks,
@@ -5031,7 +5327,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     if delivers_final_stream_log:
                         await openMeterLogger.async_log_success_event(
                             kwargs=self.model_call_details,
-                            response_obj=self.model_call_details["async_complete_streaming_response"],
+                            response_obj=self._model_call_details_view["async_complete_streaming_response"],
                             start_time=start_time,
                             end_time=end_time,
                         )
@@ -5103,7 +5399,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     if delivers_final_stream_log:
                         await customLogger.async_log_event(
                             kwargs=self.model_call_details,
-                            response_obj=self.model_call_details["async_complete_streaming_response"],
+                            response_obj=self._model_call_details_view["async_complete_streaming_response"],
                             start_time=start_time,
                             end_time=end_time,
                             print_verbose=print_verbose,
@@ -5127,7 +5423,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         print_verbose("DynamoDB Logger: Got Stream Event - Completed Stream Response")
                         await dynamoLogger.async_log_event(
                             kwargs=self.model_call_details,
-                            response_obj=self.model_call_details["async_complete_streaming_response"],
+                            response_obj=self._model_call_details_view["async_complete_streaming_response"],
                             start_time=start_time,
                             end_time=end_time,
                             print_verbose=print_verbose,
@@ -5174,12 +5470,12 @@ class Logging(LiteLLMLoggingBaseClass):
     def _failure_handler_helper_fn(
         self,
         exception: Exception,
-        traceback_exception,
-        start_time=None,
-        end_time=None,
+        traceback_exception: str | None,
+        start_time: datetime.datetime | None = None,
+        end_time: datetime.datetime | None = None,
         *,
         estimate_prompt_tokens: bool = True,
-    ):
+    ) -> tuple[datetime.datetime, datetime.datetime]:
         if start_time is None:
             start_time = self.start_time
         if end_time is None:
@@ -5188,6 +5484,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
+        self._copy_logged_provider_to_litellm_params()
 
         previous_exception: Final[object] = (
             self._failure_exception_ref()
@@ -5240,7 +5537,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## STANDARDIZED LOGGING PAYLOAD
 
-        self.model_call_details["standard_logging_object"] = get_standard_logging_object_payload(
+        failure_payload: Final = get_standard_logging_object_payload(
             kwargs=self.model_call_details,
             init_response_obj={},
             start_time=start_time,
@@ -5250,6 +5547,11 @@ class Logging(LiteLLMLoggingBaseClass):
             error_str=redact_string(str(exception)),
             original_exception=exception,
             standard_built_in_tools_params=self.standard_built_in_tools_params,
+        )
+        self.model_call_details["standard_logging_object"] = (
+            redacted_standard_logging_payload(failure_payload)
+            if failure_payload is not None and should_redact_message_logging(self.model_call_details)
+            else failure_payload
         )
         return start_time, end_time
 
@@ -5626,6 +5928,7 @@ class Logging(LiteLLMLoggingBaseClass):
             await self.invalidate_baseline_cache_estimate("failed_request")
         await self.special_failure_handlers(exception=exception)
         if not self.should_run_logging(event_type="async_failure"):  # prevent double logging
+            await self._log_failed_attempt(exception, traceback_exception, start_time, end_time)
             return
         start_time, end_time = self._failure_handler_helper_fn(
             exception=exception,
@@ -5684,7 +5987,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 return
             if isinstance(callback, CustomLogger):  # custom logger class
                 await callback.async_log_failure_event(
-                    kwargs=self.model_call_details,
+                    kwargs=redacted_model_call_details_for_custom_logger(
+                        model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
+                            model_call_details=self.model_call_details
+                        ),
+                        custom_logger=callback,
+                    ),
                     response_obj=result,
                     start_time=start_time,
                     end_time=end_time,
@@ -5745,10 +6053,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._should_run_sync_callbacks_for_async_calls() is False:
             return
 
-        if not self.stream and self._sync_success_scheduled:
+        if not self.claim_sync_success_log():
             return
-        if not self.stream:
-            self._sync_success_scheduled = True
         executor.submit(
             self.success_handler,
             result,
@@ -5765,6 +6071,8 @@ class Logging(LiteLLMLoggingBaseClass):
         end_time: datetime.datetime,
         cache_hit: bool | None = None,
     ) -> None:
+        if not self.claim_sync_success_log():
+            return
         executor.submit(self.success_handler, result, start_time, end_time, cache_hit)
 
     def _model_call_details_with_request_messages(self) -> dict[str, object]:  # mutable-ok: loggers take a dict
@@ -6054,6 +6362,16 @@ class Logging(LiteLLMLoggingBaseClass):
             MappingProxyType(dict(optional_params)), MappingProxyType(dict(litellm_params))
         )
 
+    def record_bridged_tool_names(self, full_names_by_sent_name: Mapping[str, str]) -> None:
+        self.bridged_tool_names = dict(full_names_by_sent_name)
+        self._log_bridged_tool_names()
+
+    def _log_bridged_tool_names(self) -> None:
+        if not self.bridged_tool_names:
+            self.model_call_details.pop(BRIDGED_TOOL_NAMES_KWARG, None)
+            return
+        self.model_call_details[BRIDGED_TOOL_NAMES_KWARG] = BridgedToolNames(tuple(self.bridged_tool_names.items()))
+
     def record_bridged_responses_api_response(self, response: ResponsesAPIResponse) -> None:
         self.record_bridged_model_response(self._translate_responses_api_response_to_model_response(response))
 
@@ -6250,9 +6568,9 @@ class Logging(LiteLLMLoggingBaseClass):
         httpx_response: Final[Response | None] = self.model_call_details.get("httpx_response", None)
         if httpx_response is None:
             raise ValueError("Google GenAI Generate Content: httpx_response is None")
-        dict_result: Final[GenerateContentResponseBody] = httpx_response.json()
+        decoded_body: Final = _DECODED_BODY.validate_python(httpx_response.json())
         result = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-            completion_response=dict_result,
+            completion_response=require_attributes(decoded_body, dict[str, object], "get"),
             model_response=litellm.ModelResponse(),
             model=self.model,
             logging_obj=self,
@@ -6771,7 +7089,11 @@ def build_custom_logger_compatible_class(
                     return callback
             otel_settings: Final = _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration)
             otel_logger_v2: Final = build_otel_v2_logger(
-                config=OpenTelemetryV2Config(**otel_settings), settings=otel_settings, console_default=True
+                config=OpenTelemetryV2Config(
+                    **otel_settings,  # pyright: ignore[reportUnknownArgumentType]  # Pydantic validates dynamic settings
+                ),
+                settings=otel_settings,
+                console_default=True,
             )
             _in_memory_loggers.append(otel_logger_v2)
             _maybe_auto_initialize_arize_phoenix(_in_memory_loggers)
@@ -6897,23 +7219,12 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(dynamic_rate_limiter_obj)
         return dynamic_rate_limiter_obj
     elif logging_integration == "dynamic_rate_limiter_v3":
-        from litellm.proxy.hooks.dynamic_rate_limiter_v3 import (
-            PROXY_DynamicRateLimitHandlerV3,
-        )
-
-        for callback in _in_memory_loggers:
-            if isinstance(callback, PROXY_DynamicRateLimitHandlerV3):
-                return callback
+        from litellm.proxy.hooks.model_capacity_native import native_dynamic_rate_limiter
 
         if internal_usage_cache is None:
             raise Exception(f"Internal Error: Cache cannot be empty - internal_usage_cache={internal_usage_cache}")
 
-        dynamic_rate_limiter_obj_v3: Final = PROXY_DynamicRateLimitHandlerV3(internal_usage_cache=internal_usage_cache)
-
-        if llm_router is not None and isinstance(llm_router, litellm.Router):
-            dynamic_rate_limiter_obj_v3.update_variables(llm_router=llm_router)
-        _in_memory_loggers.append(dynamic_rate_limiter_obj_v3)
-        return dynamic_rate_limiter_obj_v3
+        return native_dynamic_rate_limiter(internal_usage_cache, llm_router)  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
     elif logging_integration == "langtrace":
         if "LANGTRACE_API_KEY" not in os.environ:
             raise ValueError("LANGTRACE_API_KEY not found in environment variables")
@@ -7039,6 +7350,15 @@ def build_custom_logger_compatible_class(
         anthropic_cache_control_hook: Final = AnthropicCacheControlHook()
         _in_memory_loggers.append(anthropic_cache_control_hook)
         return anthropic_cache_control_hook
+    elif logging_integration == "prefix_block_hashes":
+        from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, PrefixBlockHashes):
+                return callback
+        prefix_block_hashes: Final = PrefixBlockHashes()
+        _in_memory_loggers.append(prefix_block_hashes)
+        return prefix_block_hashes
     elif logging_integration == "vector_store_pre_call_hook":
         from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
             VectorStorePreCallHook,
@@ -7509,13 +7829,10 @@ def get_custom_logger_compatible_class(
                 if isinstance(callback, PROXY_DynamicRateLimitHandler):
                     return callback
         elif logging_integration == "dynamic_rate_limiter_v3":
-            from litellm.proxy.hooks.dynamic_rate_limiter_v3 import (
-                PROXY_DynamicRateLimitHandlerV3,
-            )
+            from litellm.proxy.hooks.model_capacity_native import registered_native_dynamic_rate_limiter
 
-            for callback in _in_memory_loggers:
-                if isinstance(callback, PROXY_DynamicRateLimitHandlerV3):
-                    return callback
+            if (native := registered_native_dynamic_rate_limiter()) is not None:
+                return native  # pyright: ignore[reportReturnType]  # a native V2 callback takes the legacy entry's place
 
         elif logging_integration == "langtrace":
             from litellm.integrations.opentelemetry import OpenTelemetry
@@ -7539,6 +7856,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "anthropic_cache_control_hook":
             for callback in _in_memory_loggers:
                 if isinstance(callback, AnthropicCacheControlHook):
+                    return callback
+        elif logging_integration == "prefix_block_hashes":
+            from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, PrefixBlockHashes):
                     return callback
         elif logging_integration == "vector_store_pre_call_hook":
             from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
@@ -7729,7 +8052,9 @@ class StandardLoggingPayloadSetup:
         return start_time_float, end_time_float, completion_start_time_float
 
     @staticmethod
-    def append_system_prompt_messages(kwargs: dict | None = None, messages: Any | None = None):
+    def append_system_prompt_messages(
+        kwargs: Mapping[str, object] | None = None, messages: _LoggedMessages | None = None
+    ) -> _LoggedMessages | list[object] | None:
         """
         Prepend the request's top-level `system` prompt, text or content blocks, to the logged messages
         """
@@ -8035,14 +8360,16 @@ class StandardLoggingPayloadSetup:
         else:
             final_response_obj = {}
 
-        modified_final_response_obj: Final = redact_message_input_output_from_logging(
-            model_call_details=kwargs,
-            result=overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+        modified_final_response_obj: Final = _REDACTED_RESULT.validate_python(
+            redact_message_input_output_from_logging(
+                model_call_details=kwargs,
+                result=overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+            )
         )
 
-        if modified_final_response_obj is not None and isinstance(modified_final_response_obj, BaseModel):
+        if isinstance(modified_final_response_obj, BaseModel):
             return modified_final_response_obj.model_dump()
-        return modified_final_response_obj
+        return modified_final_response_obj  # pyright: ignore[reportReturnType]  # main returns the redacted value as is
 
     @staticmethod
     def get_additional_headers(
@@ -8146,8 +8473,12 @@ class StandardLoggingPayloadSetup:
                 custom_logger: Final = litellm.logging_callback_manager.get_active_custom_logger_for_callback_name(
                     cold_storage_custom_logger
                 )
-                if custom_logger and hasattr(custom_logger, "s3_path") and getattr(custom_logger, "s3_path"):
-                    s3_path = getattr(custom_logger, "s3_path")
+                if (
+                    custom_logger
+                    and has_attributes(custom_logger, _ColdStorageS3Logger, "s3_path")
+                    and custom_logger.s3_path
+                ):
+                    s3_path = custom_logger.s3_path
                 from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
 
                 if isinstance(custom_logger, S3V2Logger):
@@ -8690,7 +9021,7 @@ def get_standard_logging_object_payload(
         )
         # clean up litellm metadata
         selected_provider: Final = kwargs.get("custom_llm_provider")
-        clean_metadata: Final = StandardLoggingPayloadSetup.get_standard_logging_metadata(
+        base_metadata: Final = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=metadata,
             litellm_params=litellm_params,
             prompt_integration=kwargs.get("prompt_integration", None),
@@ -8704,6 +9035,11 @@ def get_standard_logging_object_payload(
             custom_llm_provider=selected_provider if isinstance(selected_provider, str) else None,
             is_silent_experiment=logging_obj.is_silent_experiment is True,
         )
+        subscription_details: Final = {**logging_obj.model_call_details, **_METADATA_MAPPING.validate_python(kwargs)}
+        clean_metadata: Final[StandardLoggingMetadata] = {
+            **base_metadata,
+            "claude_subscription_usage": claude_subscription_usage(subscription_details, init_response_obj),
+        }
         _request_body: Final = proxy_server_request.get("body", {})
         end_user_id: Final = clean_metadata["user_api_key_end_user_id"] or _request_body.get(
             "user", None
@@ -8745,6 +9081,8 @@ def get_standard_logging_object_payload(
         clean_hidden_params: Final = StandardLoggingPayloadSetup.get_hidden_params(hidden_params)
         if cache_hit is True or (clean_hidden_params["response_cost"] is None and raw_response_cost is not None):
             clean_hidden_params["response_cost"] = llm_response_cost
+        if clean_hidden_params["litellm_model_name"] is None:
+            clean_hidden_params["litellm_model_name"] = logging_obj.routed_deployment_model()
         if clean_hidden_params["litellm_overhead_time_ms"] is None and status == "success":
             # /v1/messages dict results and the bridge stream wrappers keep it on the logging object;
             # failure payloads stay None like every response type that carries its own _hidden_params
@@ -8781,7 +9119,7 @@ def get_standard_logging_object_payload(
             kwargs=kwargs,
         )
 
-        stream: bool | None = None
+        stream: bool | None = logging_obj.passthrough_stream
         if (
             kwargs.get("complete_streaming_response") is not None
             or kwargs.get("async_complete_streaming_response") is not None
@@ -8926,9 +9264,10 @@ def get_standard_logging_object_payload(
                 )
             ),
             response=final_response_obj,
-            model_parameters=ModelParamHelper.get_standard_logging_model_parameters(
-                kwargs.get("optional_params", None) or {}
-            ),
+            model_parameters={
+                **ModelParamHelper.get_standard_logging_model_parameters(kwargs.get("optional_params", None) or {}),
+                **(logging_obj.passthrough_model_parameters or {}),
+            },
             hidden_params=clean_hidden_params,
             model_map_information=model_cost_information,
             error_str=error_str,

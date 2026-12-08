@@ -25,6 +25,7 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     LiteLLMMessagesToResponsesAPIHandler,
     _build_responses_kwargs,
 )
+from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
 from litellm.router import Router
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
 
@@ -52,9 +53,9 @@ CHAT_COMPLETIONS_SSE_BODY = (
 )
 
 
-@pytest.mark.parametrize("continuation", [{"previous_response_id": "resp_prior"}, {"conversation": "conv_prior"}])
 @pytest.mark.parametrize("nested", [False, True])
-def test_chained_turn_keeps_system_out_of_stored_input(continuation: dict[str, str], nested: bool) -> None:
+def test_chained_turn_keeps_system_out_of_stored_input(nested: bool) -> None:
+    continuation: Final = {"conversation": "conv_prior"}
     forwarded: Final = {"extra_body": continuation} if nested else continuation
     kwargs: Final = _build_responses_kwargs(
         max_tokens=1024,
@@ -88,7 +89,7 @@ def test_auto_truncation_keeps_system_prompt_in_instructions(nested: bool) -> No
 
 @pytest.mark.parametrize(
     "request_params",
-    [{}, {"previous_response_id": "resp_prior"}, {"conversation": "conv_prior"}, {"truncation": "auto"}],
+    [{}, {"conversation": "conv_prior"}, {"truncation": "auto"}],
 )
 @pytest.mark.parametrize("nested", [False, True])
 def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
@@ -117,10 +118,70 @@ def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stored_prefix", "sent_instructions"), [("Stable prefix", None), ("Older prefix", "Stable prefix")]
+    "request_params,wire_controls,preserve_instructions",
+    [
+        ({}, {}, False),
+        ({"store": False, "drop_params": True}, {"store": False}, False),
+        ({"extra_body": {"store": False}, "drop_params": True}, {"store": False}, False),
+        ({"store": False, "additional_drop_params": ["store"]}, {}, False),
+        ({"extra_body": {"store": False}, "additional_drop_params": ["extra_body.store"]}, {"store": False}, False),
+        ({"extra_body": {"store": False}, "additional_drop_params": ["store"]}, {"store": False}, False),
+        ({"extra_body": {"store": False}, "additional_drop_params": ["extra_body"]}, {"store": False}, False),
+        ({"extra_body": {"store": None}}, {"store": None}, False),
+        (
+            {"store": False, "extra_body": {"conversation": "conv_prior"}},
+            {"store": False, "conversation": "conv_prior"},
+            True,
+        ),
+        ({"store": True}, {"store": True}, False),
+        ({"store": False}, {"store": False}, False),
+        ({"extra_body": {"store": False}}, {"store": False}, False),
+        ({"store": False, "extra_body": {"store": True}}, {"store": True}, False),
+        ({"store": True, "extra_body": {"store": False}}, {"store": False}, False),
+        ({"store": False, "conversation": "conv_prior"}, {"store": False}, True),
+        (
+            {"store": False, "previous_response_id": "resp_prior", "additional_drop_params": ["previous_response_id"]},
+            {"store": False},
+            False,
+        ),
+        (
+            {"store": False, "truncation": "auto", "additional_drop_params": ["truncation"]},
+            {"store": False},
+            False,
+        ),
+        ({"store": False, "truncation": "auto"}, {"store": False, "truncation": "auto"}, True),
+        (
+            {"store": False, "truncation": "auto", "extra_body": {"truncation": "disabled"}},
+            {"store": False, "truncation": "disabled"},
+            False,
+        ),
+        (
+            {"store": False, "truncation": "disabled", "extra_body": {"truncation": "auto"}},
+            {"store": False, "truncation": "auto"},
+            True,
+        ),
+        (
+            {"store": False, "previous_response_id": "resp_prior", "extra_body": {"previous_response_id": None}},
+            {"store": False, "previous_response_id": None},
+            False,
+        ),
+        (
+            {"store": False, "conversation": "conv_prior", "extra_body": {"conversation": None}},
+            {"store": False, "conversation": None},
+            False,
+        ),
+        (
+            {"store": False, "conversation": None, "extra_body": {"conversation": "conv_prior"}},
+            {"store": False, "conversation": "conv_prior"},
+            True,
+        ),
+    ],
 )
-async def test_messages_follow_up_sends_the_system_prompt_only_when_the_stored_chain_lacks_it(
-    stored_prefix: str, sent_instructions: str | None, monkeypatch: pytest.MonkeyPatch
+async def test_messages_system_goes_in_input_unless_a_conversation_or_truncation_holds_it(
+    request_params: dict[str, object],
+    wire_controls: dict[str, object],
+    preserve_instructions: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     response_body: Final = {
@@ -140,39 +201,84 @@ async def test_messages_follow_up_sends_the_system_prompt_only_when_the_stored_c
         ],
         "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
     }
-    stored_chain: Final = {
-        "object": "list",
-        "data": [
-            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": stored_prefix}]},
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
-        ],
-        "first_id": "msg_1",
-        "last_id": "msg_2",
-        "has_more": False,
-    }
     with respx.mock(assert_all_called=True) as router:
-        router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(
-            return_value=httpx.Response(200, json=stored_chain)
-        )
         upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=response_body)
         )
-        response: Final = await litellm.anthropic.messages.acreate(
+        counted: Final = router.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 10})
+        )
+        await litellm.anthropic.messages.acreate(
             model="openai/responses/gpt-6.2-sol",
             max_tokens=16,
             system="Stable prefix",
-            messages=[{"role": "user", "content": "again"}],
+            messages=[{"role": "user", "content": "hi"}],
             api_key="sk-test",
             cache={"no-cache": True},
-            previous_response_id="resp_prior",
+            **request_params,
         )
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=[{"role": "user", "content": "hi"}],
+            contents=None,
+            system="Stable prefix",
+            messages_format="anthropic",
+            deployment={"litellm_params": {"api_key": "sk-test", **request_params}},
+        )
+    assert upstream.call_count == 1
     request_body: Final = json.loads(upstream.calls[0].request.content)
-    assert request_body.get("instructions") == sent_instructions
-    assert request_body["previous_response_id"] == "resp_prior"
-    assert request_body["input"] == [
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "again"}]}
-    ]
-    assert response["content"] == [{"type": "text", "text": "ok"}]
+    count_body: Final = json.loads(counted.calls[0].request.content)
+    assert {key: count_body[key] for key in ("input", "instructions") if key in count_body} == {
+        key: request_body[key] for key in ("input", "instructions") if key in request_body
+    }
+    assert {
+        key: request_body[key]
+        for key in ("store", "conversation", "previous_response_id", "truncation")
+        if key in request_body
+    } == wire_controls
+    user_input: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    if preserve_instructions:
+        assert request_body["instructions"] == "Stable prefix"
+        assert request_body["input"] == [user_input]
+    else:
+        assert "instructions" not in request_body
+        assert request_body["input"] == [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Stable prefix"}]},
+            user_input,
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        {"previous_response_id": "resp_prior"},
+        {"extra_body": {"previous_response_id": "resp_prior"}},
+        {"previous_response_id": "resp_prior", "drop_params": True},
+        {"extra_body": {"previous_response_id": "resp_prior"}, "additional_drop_params": ["previous_response_id"]},
+        {"previous_response_id": None, "extra_body": {"previous_response_id": "resp_prior"}},
+        {"previous_response_id": ""},
+    ],
+)
+async def test_messages_rejects_previous_response_id_before_calling_the_provider(
+    request_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=False) as router:
+        upstream: Final = router.route().mock(return_value=httpx.Response(500))
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                model="openai/responses/gpt-6.2-sol",
+                max_tokens=16,
+                system="Stable prefix",
+                messages=[{"role": "user", "content": "again"}],
+                api_key="sk-test",
+                cache={"no-cache": True},
+                **request_params,
+            )
+    assert not upstream.called
+    assert rejected.value.status_code == 400
+    assert "/v1/responses" in rejected.value.message
 
 
 def test_build_responses_kwargs_never_asks_the_nested_call_to_replay_a_stream():
@@ -1499,6 +1605,39 @@ async def test_openai_turn_is_sent_again_once_without_replayed_reasoning_the_bac
     assert events[-1]["type"] in ("message", "message_stop")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The encrypted content for item rs_1 could not be verified.",
+        "Encrypted content could not be decrypted or parsed.",
+    ],
+)
+async def test_openai_turn_is_sent_again_when_only_the_error_code_names_the_rejected_reasoning(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    rejection: Final = {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "invalid_encrypted_content",
+        }
+    }
+    upstream: Final = _upstream(respx_mock, monkeypatch, httpx.Response(400, json=rejection), False)
+
+    await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=64,
+        messages=_history(replayed_reasoning=True),
+        model="openai/gpt-5.6-luna",
+        tools=[dict(BASH_TOOL)],
+        stream=False,
+        custom_llm_provider="openai",
+    )
+
+    assert _replayed_reasoning_counts(upstream) == [1, 0]
+
+
 def test_sync_openai_turn_is_sent_again_once_without_replayed_reasoning_the_backend_cannot_decrypt(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1709,35 +1848,3 @@ async def test_openai_turn_is_not_sent_again_for_other_rejections(
         )
 
     assert upstream.call_count == 1
-
-
-@pytest.mark.parametrize(
-    ("store_params", "system_in_input"),
-    [
-        ({}, True),
-        ({"store": True}, True),
-        ({"store": "false"}, True),
-        ({"store": False}, True),
-        ({"store": True, "extra_body": {"store": False}}, True),
-        ({"store": False, "extra_body": {"store": True}}, True),
-        ({"store": False, "extra_body": {"store": None}}, True),
-        ({"store": False, "additional_drop_params": ["store"]}, True),
-        ({"store": True, "previous_response_id": "resp_prior"}, False),
-        ({"conversation": "conv_prior"}, False),
-        ({"extra_body": {"truncation": "auto"}}, False),
-    ],
-)
-def test_messages_system_prompt_goes_in_input_unless_the_request_continues_a_chain(
-    store_params: dict[str, object], system_in_input: bool
-) -> None:
-    kwargs: Final = _build_responses_kwargs(
-        max_tokens=1024,
-        messages=MESSAGES,
-        model="openai/gpt-6.2-sol",
-        system="Be brief.",
-        extra_kwargs={"custom_llm_provider": "openai", **store_params},
-    )
-    developer: Final = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Be brief."}]}
-    assert (kwargs["input"][0] == developer) is system_in_input, kwargs
-    assert (kwargs.get("instructions") is None) is system_in_input, kwargs
-
