@@ -589,7 +589,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         }
 
         if "max_output_tokens" in params:
-            params["max_output_tokens"] = self._enforce_min_max_output_tokens(params.get("max_output_tokens"))
+            max_output_tokens: Final = params.get("max_output_tokens")
+            if max_output_tokens is None or isinstance(max_output_tokens, int):
+                params["max_output_tokens"] = self._enforce_min_max_output_tokens(max_output_tokens)
 
         if (
             self.custom_llm_provider == LlmProviders.OPENAI
@@ -1145,7 +1147,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             verbose_logger.debug(
                 "Error constructing ResponsesAPIResponse: %s, using model_construct", raw_response_json
             )
-            response = ResponsesAPIResponse.model_construct(**raw_response_json)
+            response = ResponsesAPIResponse.model_construct(**raw_response_json, _fields_set=set(raw_response_json))
 
         # Store processed headers in additional_headers so they get returned to the client
         response.hidden_params["additional_headers"] = processed_headers
@@ -1569,7 +1571,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             verbose_logger.debug(
                 "Error constructing ResponsesAPIResponse: %s, using model_construct", raw_response_json
             )
-            response = ResponsesAPIResponse.model_construct(**raw_response_json)
+            response = ResponsesAPIResponse.model_construct(**raw_response_json, _fields_set=set(raw_response_json))
 
         response.hidden_params["additional_headers"] = processed_headers
         response.hidden_params["headers"] = raw_response_headers
