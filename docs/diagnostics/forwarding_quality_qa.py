@@ -161,7 +161,11 @@ def probe(writer: str, reader: str) -> None:
     headers: Final = {"Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}"}
     now: Final = datetime.now(timezone.utc)
     start: Final = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
-    params: Final = {"start": start.isoformat(), "end": (start + timedelta(minutes=20)).isoformat()}
+    params: Final = {
+        "start_time": start.isoformat(),
+        "end_time": (start + timedelta(minutes=20)).isoformat(),
+        "interval": "10m",
+    }
     with httpx.Client(base_url=writer, headers=headers, timeout=30) as client:
         for route, model, streamed, expected in CASES:
             payload = (
@@ -182,21 +186,37 @@ def probe(writer: str, reader: str) -> None:
         legacy: Final = client.get("/observability/routing-stats").raise_for_status().json()
         attempts: Final = [(row["model_id"], row["success"], row["failure"]) for row in legacy["items"]]
         sys.stdout.write(f"routing {attempts}\n")
-        stats: Final = client.get("/observability/forwarding-quality", params=params)
+        path: Final = "/observability/forwarding-quality"
+        stats: Final = client.get(path, params=params)
         sys.stdout.write(f"quality {stats.status_code}\n")
-        if stats.status_code == 404:
-            return
-        assert client.get("/observability/forwarding-quality", params=params, headers=invalid).status_code in (401, 403)
+        assert client.get(path, params=params, headers=invalid).status_code in (401, 403)
+        assert client.get(path, params={**params, "interval": "1h"}).status_code == 422
+        assert (
+            client.get(path, params={**params, "start_time": start.replace(tzinfo=None).isoformat()}).status_code == 422
+        )
+        seven: Final = {
+            "start_time": (start - timedelta(minutes=70)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "interval": "10m",
+        }
+        history: Final = client.get(path, params=seven).raise_for_status().json()
+        assert history["version"] == "v1" and history["as_of"].endswith("Z")
+        assert len(history["windows"]) == 7
+        assert history["windows"][0]["start_time"] == seven["start_time"]
+        assert history["windows"][-1]["end_time"] == seven["end_time"]
         windows: Final = stats.raise_for_status().json()["windows"]
+        assert client.get(path, params=params).raise_for_status().json()["windows"] == windows
         for window in windows:
-            if window["requests"]["total"]:
+            if window["successful_requests"]:
                 sys.stdout.write(json.dumps(window, indent=2) + "\n")
-        for field, expected in (("requests", (11, 7, 3, 1, 0)), ("attempts", (11, 7, 4, 0, 0))):
-            totals: Final = tuple(
-                sum(window[field][name] for window in windows)
-                for name in ("total", "success", "failure", "excluded", "unknown")
-            )
-            assert totals == expected, (field, totals)
+            assert sum(row["count"] for row in window["failures"]) == window["failed_requests"]
+            assert sum(window["excluded_by_reason"].values()) == window["excluded_requests"]
+        fields: Final = ("successful_requests", "failed_requests", "excluded_requests", "unknown_requests")
+        totals: Final = tuple(sum(window[name] for window in windows) for name in fields)
+        assert totals == (7, 3, 1, 0), totals
+        rows: Final = tuple(row for window in windows for row in window["attempts"])
+        assert tuple(sum(row[name] for row in rows) for name in ("success", "failure", "excluded")) == (7, 4, 0)
+        assert sum(row["by_reason"].get("upstream_502", 0) for row in rows) == 2
 
 
 async def store_probe() -> None:

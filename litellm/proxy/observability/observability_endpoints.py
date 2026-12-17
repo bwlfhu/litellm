@@ -13,7 +13,7 @@ from pydantic import AwareDatetime, BaseModel, TypeAdapter, ValidationError
 
 from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.observability.forwarding_quality import WINDOW, Report
+from litellm.proxy.observability.forwarding_quality import WINDOW, Report, display_names, quality_window
 from litellm.proxy.observability.forwarding_store import Collector
 from litellm.proxy.observability.routing_stats import RoutingStatsStore
 
@@ -24,27 +24,36 @@ router: Final = APIRouter()
 async def get_forwarding_quality(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    start: Annotated[AwareDatetime, Query(description="Inclusive ISO 8601 start with timezone, aligned to ten minutes")],
-    end: Annotated[AwareDatetime, Query(description="Exclusive ISO 8601 end with timezone, at most one day after start")],
+    start_time: Annotated[AwareDatetime, Query(description="Inclusive RFC 3339 start aligned to ten minutes")],
+    end_time: Annotated[AwareDatetime, Query(description="Exclusive RFC 3339 end at most one day after start")],
+    interval: Literal["10m"] = Query(default="10m"),
 ) -> Report:
     """Read forwarding outcomes and upstream attempts for fixed ten-minute windows."""
     if not user_api_key_has_admin_view(user_api_key_dict):
         raise HTTPException(status_code=403, detail="Admin view permission required")
-    first, stop = start.timestamp(), end.timestamp()
+    first, stop = start_time.timestamp(), end_time.timestamp()
     if first % WINDOW or stop % WINDOW or not 0 < stop - first <= 86400:
         raise HTTPException(status_code=422, detail="Expected aligned ten-minute windows spanning at most one day")
     application: Final[object] = request.scope.get("app")
-    collector: Final[object] = getattr(application.state, "forwarding", None) if isinstance(application, FastAPI) else None
+    collector: Final[object] = (
+        getattr(application.state, "forwarding", None) if isinstance(application, FastAPI) else None
+    )
     if not isinstance(collector, Collector):
         raise HTTPException(status_code=503, detail="Forwarding quality collection is unavailable")
-    now: Final = time.time()
+    from litellm.proxy.proxy_server import llm_router
+
+    now: Final = datetime.now(timezone.utc)
     try:
         windows: Final = await asyncio.gather(
-            *(collector.store.read(timestamp, now) for timestamp in range(int(first), int(stop), WINDOW))
+            *(collector.store.read(timestamp, now.timestamp()) for timestamp in range(int(first), int(stop), WINDOW))
         )
+        deployments: Final = _deployments(llm_router)
+        models: Final = frozenset(name for entry in deployments if isinstance(name := entry.get("model_name"), str))
+        channels: Final = frozenset(channel for entry in deployments if (channel := _channel(entry)))
+        names: Final = display_names(models, channels)
+        return Report(as_of=now, windows=tuple(quality_window(window, names) for window in windows))
     except Exception as error:
         raise HTTPException(status_code=503, detail="Forwarding quality read failed") from error
-    return Report(windows=tuple(windows))
 
 
 class RoutingStatsItem(BaseModel, frozen=True):
@@ -169,7 +178,15 @@ def _deployment_identity(deployment: Mapping[str, object], model: str | None) ->
     return deployment_id, model_group
 
 
-def _get_status_deployments(llm_router: object, model: str | None) -> tuple[tuple[str, str], ...]:
+def _channel(entry: Mapping[str, object]) -> str | None:
+    info: Final = _as_mapping(entry.get("model_info")) or _EMPTY_MAPPING
+    groups: Final = info.get("access_groups")
+    if isinstance(groups, (list, tuple)) and groups and isinstance(groups[0], str):
+        return groups[0]
+    return None
+
+
+def _deployments(llm_router: object) -> tuple[Mapping[str, object], ...]:
     get_model_list: Final = getattr(llm_router, "get_model_list", None)
     if not callable(get_model_list):
         return ()
@@ -177,7 +194,11 @@ def _get_status_deployments(llm_router: object, model: str | None) -> tuple[tupl
     if not isinstance(raw_deployments, list):
         return ()
     deployments: Final = _OBJECTS_ADAPTER.validate_python(raw_deployments)
-    mappings: Final = tuple(filter(None, map(_as_mapping, deployments)))
+    return tuple(filter(None, map(_as_mapping, deployments)))
+
+
+def _get_status_deployments(llm_router: object, model: str | None) -> tuple[tuple[str, str], ...]:
+    mappings: Final = _deployments(llm_router)
     identities: Final = tuple(filter(None, (_deployment_identity(deployment=entry, model=model) for entry in mappings)))
     return tuple(dict.fromkeys(identities))
 

@@ -1,10 +1,12 @@
 import hashlib
+import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from itertools import groupby
+from itertools import chain, groupby
+from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, NonNegativeInt
 from starlette.exceptions import HTTPException
 
 from litellm import exceptions
@@ -204,9 +206,148 @@ class Window(BaseModel, frozen=True):
     attempt_groups: tuple[Group, ...]
 
 
+FailureStage: TypeAlias = Literal["routing", "gateway", "upstream", "transport"]
+
+
+class Failure(BaseModel, frozen=True):
+    stage: FailureStage
+    channel: str
+    model: str
+    reason: str
+    count: NonNegativeInt
+
+
+class Attempts(BaseModel, frozen=True):
+    channel: str
+    model: str
+    deployment: str
+    success: NonNegativeInt
+    failure: NonNegativeInt
+    excluded: NonNegativeInt
+    by_reason: Mapping[str, NonNegativeInt]
+
+
+class QualityWindow(BaseModel, frozen=True):
+    start_time: datetime
+    end_time: datetime
+    complete: bool
+    successful_requests: NonNegativeInt
+    failed_requests: NonNegativeInt
+    excluded_requests: NonNegativeInt
+    unknown_requests: NonNegativeInt
+    excluded_by_reason: Mapping[str, NonNegativeInt]
+    failures: tuple[Failure, ...]
+    attempts: tuple[Attempts, ...]
+
+
 class Report(BaseModel, frozen=True):
-    retention_seconds: int = RETENTION
-    windows: tuple[Window, ...]
+    version: Literal["v1"] = "v1"
+    as_of: datetime
+    windows: tuple[QualityWindow, ...]
+
+
+_REASONS: Final = MappingProxyType(
+    {
+        "authentication": "caller_auth",
+        "permission": "caller_permission",
+        "budget": "caller_budget",
+        "caller_limit": "caller_rate_limit",
+        "invalid_input": "invalid_request",
+        "cancelled": "caller_cancelled",
+        "capacity": "gateway_capacity",
+        "conversion": "gateway_conversion",
+        "cooldown": "no_available_deployment",
+        "no_deployment": "no_available_deployment",
+        "router_limit": "router_rate_limit",
+        "credentials": "upstream_auth",
+        "balance": "upstream_budget",
+        "upstream_limit": "upstream_rate_limit",
+        "network": "connection",
+        "interrupted": "stream_interrupted",
+    }
+)
+
+
+def _reason(result: Result) -> str:
+    if result.reason == "upstream_http" and result.status is not None:
+        return f"upstream_{result.status}"
+    return _REASONS.get(result.reason, result.reason)
+
+
+def _stage(stage: Stage) -> FailureStage:
+    if stage == "router":
+        return "routing"
+    if stage in ("stream", "transport"):
+        return "transport"
+    return "upstream" if stage == "upstream" else "gateway"
+
+
+def _reasons(counts: Counts, kind: Kind) -> Mapping[str, int]:
+    rows: Final = tuple(item for item in counts.breakdown if item.result.kind == kind)
+    return {
+        reason: sum(item.count for item in rows if _reason(item.result) == reason)
+        for reason in sorted({_reason(item.result) for item in rows})
+    }
+
+
+def display_names(models: frozenset[str], channels: frozenset[str]) -> Mapping[Label, str]:
+    return {
+        **{
+            key: name
+            for name in models
+            if (
+                re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", name)
+                and not name.lower().startswith(("sk-", "key-", "token-", "bearer-"))
+                and (key := label("model", name))
+            )
+        },
+        **{
+            channel_key: name
+            for name in channels
+            if (re.fullmatch(r"[A-Z][A-Z0-9_]{0,15}", name) and (channel_key := label("channel", name)))
+        },
+    }
+
+
+def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
+    def display(value: Label | None) -> str:
+        return names.get(value, value.name) if value else ""
+
+    def failures(group: Group) -> tuple[tuple[tuple[FailureStage, str, str, str], int], ...]:
+        channel, model = display(group.dimensions.channel), display(group.dimensions.model)
+        return tuple(
+            ((_stage(item.result.stage), channel, model, _reason(item.result)), item.count)
+            for item in group.counts.breakdown
+            if item.result.kind == "failure"
+        )
+
+    ordered: Final = sorted(chain.from_iterable(map(failures, window.request_groups)))
+    return QualityWindow(
+        start_time=window.start,
+        end_time=window.end,
+        complete=window.complete,
+        successful_requests=window.requests.success,
+        failed_requests=window.requests.failure,
+        excluded_requests=window.requests.excluded,
+        unknown_requests=window.requests.unknown,
+        excluded_by_reason=_reasons(window.requests, "excluded"),
+        failures=tuple(
+            Failure(stage=stage, channel=channel, model=model, reason=reason, count=sum(row[1] for row in rows))
+            for (stage, channel, model, reason), rows in groupby(ordered, key=lambda row: row[0])
+        ),
+        attempts=tuple(
+            Attempts(
+                channel=display(group.dimensions.channel),
+                model=display(group.dimensions.model),
+                deployment=display(group.dimensions.deployment),
+                success=group.counts.success,
+                failure=group.counts.failure,
+                excluded=group.counts.excluded,
+                by_reason=_reasons(group.counts, "failure"),
+            )
+            for group in window.attempt_groups
+        ),
+    )
 
 
 def _counts(rows: Mapping[Metric, int]) -> Counts:

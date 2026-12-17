@@ -14,9 +14,12 @@ from litellm.proxy.observability.forwarding_quality import (
     UNKNOWN,
     WINDOW,
     Metric,
+    Report,
     Result,
     caller,
     dimensions,
+    display_names,
+    quality_window,
     rejection,
     summarize,
     upstream,
@@ -103,3 +106,72 @@ def test_unknowns_and_missing_replica_coverage_do_not_look_like_no_traffic() -> 
     revised: Final = summarize(_START, _NOW, {**covered, **_results((UNKNOWN, 1))}, 2)
     assert (revised.coverage, revised.complete, revised.requests.unknown) == ("unknown", False, 1)
     assert revised.requests.error_rate_pct is None
+
+
+def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures() -> None:
+    target: Final = Deployment(_MODEL, "EDGE", "qa-private-deployment", "https://user:secret@invalid.test")
+    outcome: Final = dimensions(_MODEL, target)
+    success: Final = Metric(unit="attempt", dimensions=outcome, result=SUCCESS)
+    failure: Final = Metric(unit="attempt", dimensions=outcome, result=upstream(502, None))
+    fields: Final = {
+        **_heartbeats(("first", "second")),
+        **_results((SUCCESS, 54), (_ROUTING, 3), (_BUDGET, 66), (INVALID, 1)),
+        success.model_dump_json(): 54,
+        failure.model_dump_json(): 1,
+    }
+    window: Final = summarize(_START, _NOW, fields, 2)
+    names: Final = display_names(frozenset({_MODEL}), frozenset({"EDGE"}))
+    report: Final = Report(as_of=window.as_of, windows=(quality_window(window, names),))
+    assert outcome.deployment is not None
+    assert report.model_dump(mode="json") == {
+        "version": "v1",
+        "as_of": "2026-12-17T00:12:00Z",
+        "windows": [
+            {
+                "start_time": "2026-12-17T00:00:00Z",
+                "end_time": "2026-12-17T00:10:00Z",
+                "complete": True,
+                "successful_requests": 54,
+                "failed_requests": 3,
+                "excluded_requests": 67,
+                "unknown_requests": 0,
+                "excluded_by_reason": {"caller_budget": 66, "invalid_request": 1},
+                "failures": [
+                    {"stage": "routing", "channel": "", "model": _MODEL, "reason": "router_rate_limit", "count": 3}
+                ],
+                "attempts": [
+                    {
+                        "channel": "EDGE",
+                        "model": _MODEL,
+                        "deployment": outcome.deployment.name,
+                        "success": 54,
+                        "failure": 1,
+                        "excluded": 0,
+                        "by_reason": {"upstream_502": 1},
+                    }
+                ],
+            }
+        ],
+    }
+    assert target.identifier not in report.model_dump_json()
+
+
+def test_v1_failure_groups_merge_deployments_and_redact_unsafe_registry_values() -> None:
+    model, channel = "sk-not-for-display", "https://user:pass@invalid.test"
+    rows: Final = {
+        Metric(
+            unit="request",
+            dimensions=dimensions(model, Deployment(model, channel, identifier)),
+            result=upstream(429, None),
+        ).model_dump_json(): count
+        for identifier, count in (("first", 3), ("second", 4))
+    }
+    names: Final = display_names(frozenset({model}), frozenset({channel}))
+    snapshot: Final = quality_window(summarize(_START, _NOW, rows, 2), names)
+    (group,) = snapshot.failures
+    assert group.reason == "upstream_rate_limit"
+    assert group.count == snapshot.failed_requests == 7
+    assert group.stage == "upstream"
+    assert group.model.startswith("model-") and group.channel.startswith("channel-")
+    assert channel not in snapshot.model_dump_json() and model not in snapshot.model_dump_json()
+    assert not snapshot.complete
