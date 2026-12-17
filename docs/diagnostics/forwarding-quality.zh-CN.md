@@ -10,7 +10,7 @@
 
 `successful_requests`、`failed_requests`、`excluded_requests`、`unknown_requests` 互斥，合计为已采集的外部终态总量。有效样本数为前两项之和，错误率由 PDEP 用失败数除以有效样本数计算，分母为零时留空。`excluded_by_reason` 的值之和等于排除数。`failures` 按阶段、通道、模型和原因互斥分组，`count` 之和等于最终失败数。
 
-`attempts` 按通道、模型和部署独立统计实际发送。`by_reason` 仅拆分失败尝试，合计等于该行 `failure`。内部兜底成功时，主指标记一次成功，首次失败仍在尝试数组中。路由失败且未选出部署时，`channel` 为空字符串，不增加尝试。
+`attempts` 按通道、模型和部署独立统计实际发送。`by_reason` 仅拆分失败尝试，合计等于该行 `failure`。各行 `unknown` 合计等于窗口的 `unknown_attempts`，不混入失败或排除数。内部兜底成功时，主指标记一次成功，首次失败仍在尝试数组中。路由失败且未选出部署时，`channel` 为空字符串，不增加尝试。
 
 模型和通道只展示当前路由配置中符合短名称格式的值，通道取 `model_info.access_groups` 第一项。未配置通道时返回空字符串。其他值使用稳定脱敏名，格式为维度前缀加配置值 SHA-256 的前十位十六进制字符。部署始终用脱敏名，维护人员可离线计算并匹配。接口不返回 Key、调用方身份、请求 ID、URL、请求或响应内容。
 
@@ -30,9 +30,11 @@
 
 配置共享协调 Redis，并在每个代理进程设置相同的 `LITELLM_FORWARDING_WORKERS`。值为共享这组统计的总工作进程数，例如四个 Pod 各运行一个进程则设为 `4`。只有启用该配置的 Python 代理会采集，副本应使用相同配置、时钟和 Redis 命名空间。不要让两套环境共用这个命名空间。Redis 应启用生产可用的持久化策略，不能用随时会逐出的缓存作为唯一存储。
 
-每个终态有服务端生成的去重 ID。Redis 在同一个原子操作中去重和累加。工作进程完成每个 30 秒区间且队列排空后写心跳，缺少预期心跳或发生记录写入异常时，窗口不会标成完整。进程崩溃可能丢失尚未写入的队列，不能回填这些丢失的详情。不可从日累计或消费明细倒推补齐。每个窗口自结束起保留七天，Redis 丢失或过期均可能表现为 `missing`。
+每个终态有服务端生成的去重 ID。Redis 在同一个原子操作中去重和累加。工作进程完成每个 30 秒区间且队列排空后写心跳。每个窗口自结束起保留七天。进程崩溃可能丢失尚未写入的队列，不能从日累计或消费明细倒推补齐。
 
-窗口结束两分钟后，心跳齐全、无写入缺口且未发现未知终态和未知尝试时才标记 `complete=true`。完整但无流量的窗口返回全零和空明细。仍在进行、等待迟到、缺失、覆盖不足或含未知的窗口返回 `complete=false`。PDEP 只在 `complete=true`、`unknown_requests=0` 且有效样本不少于 50 次时判断告警或恢复。迟到写入按原终态时间修订原窗口，即使之前已经拉取也需重新读取。
+`complete` 只表示外部终态完整，`attempts_complete` 只表示通道尝试完整。窗口结束不足两分钟、缺心跳、无采集记录或存在旧版无法区分来源的写入缺口时，两者均为 `false`。通过共同检查后，未知数和新写入缺口只影响所属指标。完整但无流量的窗口返回全零和空明细。
+
+例如外部终态全部归因、心跳和写入均正常，但有 32 次未知尝试时，返回 `complete=true`、`unknown_requests=0`、`attempts_complete=false`、`unknown_attempts=32`。PDEP 在 `complete=true`、`unknown_requests=0` 且有效样本不少于 50 次时判断主指标告警或恢复，不受 `attempts_complete` 限制。通道诊断单独提示覆盖不足。重新拉取时按窗口覆盖旧快照，迟到写入和历史窗口都按这套规则重新计算。
 
 ## 隔离联调
 
@@ -76,16 +78,18 @@ python -m pytest -q tests/unit/proxy/observability/test_forwarding_quality.py te
     "start_time": "2026-12-17T00:00:00Z",
     "end_time": "2026-12-17T00:10:00Z",
     "complete": true,
+    "attempts_complete": true,
     "successful_requests": 54,
     "failed_requests": 3,
     "excluded_requests": 67,
     "unknown_requests": 0,
+    "unknown_attempts": 0,
     "excluded_by_reason": {"caller_budget": 66, "invalid_request": 1},
     "failures": [
       {"stage": "routing", "channel": "", "model": "test-model", "reason": "router_rate_limit", "count": 3}
     ],
     "attempts": [
-      {"channel": "EDGE", "model": "test-model", "deployment": "deployment-2fc16abc38", "success": 54, "failure": 1, "excluded": 0, "by_reason": {"upstream_502": 1}}
+      {"channel": "EDGE", "model": "test-model", "deployment": "deployment-2fc16abc38", "success": 54, "failure": 1, "excluded": 0, "unknown": 0, "by_reason": {"upstream_502": 1}}
     ]
   }]
 }

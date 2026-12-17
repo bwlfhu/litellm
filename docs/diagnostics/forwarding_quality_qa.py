@@ -211,6 +211,9 @@ def probe(writer: str, reader: str) -> None:
                 sys.stdout.write(json.dumps(window, indent=2) + "\n")
             assert sum(row["count"] for row in window["failures"]) == window["failed_requests"]
             assert sum(window["excluded_by_reason"].values()) == window["excluded_requests"]
+            assert sum(row["unknown"] for row in window["attempts"]) == window["unknown_attempts"]
+            assert not window["complete"] or window["unknown_requests"] == 0
+            assert not window["attempts_complete"] or window["unknown_attempts"] == 0
         fields: Final = ("successful_requests", "failed_requests", "excluded_requests", "unknown_requests")
         totals: Final = tuple(sum(window[name] for window in windows) for name in fields)
         assert totals == (7, 3, 1, 0), totals

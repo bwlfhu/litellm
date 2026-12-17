@@ -132,10 +132,12 @@ def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures(
                 "start_time": "2026-12-17T00:00:00Z",
                 "end_time": "2026-12-17T00:10:00Z",
                 "complete": True,
+                "attempts_complete": True,
                 "successful_requests": 54,
                 "failed_requests": 3,
                 "excluded_requests": 67,
                 "unknown_requests": 0,
+                "unknown_attempts": 0,
                 "excluded_by_reason": {"caller_budget": 66, "invalid_request": 1},
                 "failures": [
                     {"stage": "routing", "channel": "", "model": _MODEL, "reason": "router_rate_limit", "count": 3}
@@ -148,6 +150,7 @@ def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures(
                         "success": 54,
                         "failure": 1,
                         "excluded": 0,
+                        "unknown": 0,
                         "by_reason": {"upstream_502": 1},
                     }
                 ],
@@ -155,6 +158,52 @@ def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures(
         ],
     }
     assert target.identifier not in report.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("unknown_requests", "unknown_attempts", "expected"),
+    ((0, 32, (True, False)), (0, 29, (True, False)), (1, 0, (False, True)), (1, 32, (False, False))),
+)
+def test_v1_request_and_attempt_completeness_are_independent(
+    unknown_requests: int, unknown_attempts: int, expected: tuple[bool, bool]
+) -> None:
+    request_outcomes: Final = ((UNKNOWN, unknown_requests),) if unknown_requests else ()
+    attempt: Final = Metric(unit="attempt", dimensions=dimensions(_MODEL, _TARGET), result=UNKNOWN)
+    rows: Final = {
+        **_heartbeats(("first", "second", "third", "fourth")),
+        **_results((SUCCESS, 54), (_ROUTING, 3), *request_outcomes),
+        **({attempt.model_dump_json(): unknown_attempts} if unknown_attempts else {}),
+    }
+    snapshot: Final = quality_window(summarize(_START, _NOW, rows, 4), {})
+    assert snapshot.complete is expected[0]
+    assert snapshot.attempts_complete is expected[1]
+    assert (snapshot.successful_requests, snapshot.failed_requests, snapshot.unknown_requests) == (
+        54,
+        3,
+        unknown_requests,
+    )
+    assert snapshot.unknown_attempts == unknown_attempts
+    assert sum(group.unknown for group in snapshot.attempts) == unknown_attempts
+
+
+@pytest.mark.parametrize(
+    ("now", "workers", "gap", "expected"),
+    (
+        (_NOW, 2, None, (True, True)),
+        (_START + 1, 2, None, (False, False)),
+        (_NOW - 1, 2, None, (False, False)),
+        (_NOW, 3, None, (False, False)),
+        (_NOW, 2, "gap", (False, False)),
+        (_NOW, 2, "gap:request", (False, True)),
+        (_NOW, 2, "gap:attempt", (True, False)),
+    ),
+)
+def test_v1_collection_gaps_only_block_the_affected_metrics(
+    now: int, workers: int, gap: str | None, expected: tuple[bool, bool]
+) -> None:
+    fields: Final = {**_heartbeats(("first", "second")), **({gap: 1} if gap else {})}
+    snapshot: Final = quality_window(summarize(_START, now, fields, workers), {})
+    assert (snapshot.complete, snapshot.attempts_complete) == expected
 
 
 def test_v1_failure_groups_merge_deployments_and_redact_unsafe_registry_values() -> None:

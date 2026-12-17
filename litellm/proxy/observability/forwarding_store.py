@@ -65,13 +65,16 @@ class Collector:
         )
         self.worker: Final = uuid.uuid4().hex
         self.queue: Final[asyncio.Queue[Event]] = asyncio.Queue(maxsize=8192)
-        self.gaps: frozenset[int] = frozenset()
+        self.gaps: frozenset[tuple[int, str]] = frozenset()
+
+    def _mark_gap(self, event: Event) -> None:
+        self.gaps = self.gaps | {(bucket(event.timestamp), f"gap:{event.metric.unit}")}
 
     def publish(self, event: Event) -> None:
         try:
             self.queue.put_nowait(event)
         except asyncio.QueueFull:
-            self.gaps = self.gaps | {bucket(event.timestamp)}
+            self._mark_gap(event)
 
     async def _consume(self) -> None:
         while True:
@@ -81,7 +84,7 @@ class Collector:
         try:
             await RoutingStatsStore.retry(lambda: self.store.record(event))
         except Exception:  # noqa: BLE001  # telemetry failures mark a coverage gap without stopping collection
-            self.gaps = self.gaps | {bucket(event.timestamp)}
+            self._mark_gap(event)
             verbose_proxy_logger.warning("Forwarding quality write failed")
         finally:
             self.queue.task_done()
@@ -96,7 +99,7 @@ class Collector:
         await self.queue.join()
         try:
             for gap in self.gaps:
-                await self.store.write(gap, "gap")
+                await self.store.write(*gap)
                 self.gaps = self.gaps - {gap}
             slot: Final = int(started % WINDOW // HEARTBEAT)
             if started % HEARTBEAT < 5 and time.time() - started < HEARTBEAT + 5:

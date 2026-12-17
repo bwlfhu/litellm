@@ -189,14 +189,18 @@ class Group(BaseModel, frozen=True):
     counts: Counts
 
 
+Coverage: TypeAlias = Literal["open", "settling", "missing", "partial", "unknown", "complete"]
+
+
 class Window(BaseModel, frozen=True):
     start: datetime
     end: datetime
     as_of: datetime
     complete_after: datetime
     version: Literal["forwarding.v1"] = "forwarding.v1"
-    coverage: Literal["open", "settling", "missing", "partial", "unknown", "complete"]
+    coverage: Coverage
     complete: bool
+    attempts_complete: bool
     covered_intervals: int
     expected_intervals: int
     expected_workers: int
@@ -224,6 +228,7 @@ class Attempts(BaseModel, frozen=True):
     success: NonNegativeInt
     failure: NonNegativeInt
     excluded: NonNegativeInt
+    unknown: NonNegativeInt
     by_reason: Mapping[str, NonNegativeInt]
 
 
@@ -231,10 +236,12 @@ class QualityWindow(BaseModel, frozen=True):
     start_time: datetime
     end_time: datetime
     complete: bool
+    attempts_complete: bool
     successful_requests: NonNegativeInt
     failed_requests: NonNegativeInt
     excluded_requests: NonNegativeInt
     unknown_requests: NonNegativeInt
+    unknown_attempts: NonNegativeInt
     excluded_by_reason: Mapping[str, NonNegativeInt]
     failures: tuple[Failure, ...]
     attempts: tuple[Attempts, ...]
@@ -330,10 +337,12 @@ def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
         start_time=window.start,
         end_time=window.end,
         complete=window.complete,
+        attempts_complete=window.attempts_complete,
         successful_requests=window.requests.success,
         failed_requests=window.requests.failure,
         excluded_requests=window.requests.excluded,
         unknown_requests=window.requests.unknown,
+        unknown_attempts=window.attempts.unknown,
         excluded_by_reason=_reasons(window.requests, "excluded"),
         failures=tuple(
             Failure(stage=stage, channel=channel, model=model, reason=reason, count=sum(row[1] for row in rows))
@@ -347,6 +356,7 @@ def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
                 success=group.counts.success,
                 failure=group.counts.failure,
                 excluded=group.counts.excluded,
+                unknown=group.counts.unknown,
                 by_reason=_reasons(group.counts, "failure"),
             )
             for group in window.attempt_groups
@@ -397,26 +407,27 @@ def summarize(start: int, now: float, fields: Mapping[str, int], workers: int) -
     covered: Final = sum(sum(key.startswith(f"hb:{slot}:") for key in fields) >= workers for slot in range(intervals))
     end: Final = start + WINDOW
     totals, attempts_total = _counts(requests), _counts(attempts)
-    coverage: Final = (
-        "open"
-        if now < end
-        else "missing"
-        if not fields
-        else "settling"
-        if now < end + GRACE
-        else "partial"
-        if covered < intervals or "gap" in fields
-        else "unknown"
-        if totals.unknown or attempts_total.unknown
-        else "complete"
-    )
+
+    def coverage(unit: Literal["request", "attempt"], counts: Counts) -> Coverage:
+        if now < end:
+            return "open"
+        if not fields:
+            return "missing"
+        if now < end + GRACE:
+            return "settling"
+        if covered < intervals or "gap" in fields or f"gap:{unit}" in fields:
+            return "partial"
+        return "unknown" if counts.unknown else "complete"
+
+    request_coverage: Final = coverage("request", totals)
     return Window(
         start=_utc(start),
         end=_utc(end),
         as_of=_utc(now),
         complete_after=_utc(end + GRACE),
-        coverage=coverage,
-        complete=coverage == "complete",
+        coverage=request_coverage,
+        complete=request_coverage == "complete",
+        attempts_complete=coverage("attempt", attempts_total) == "complete",
         covered_intervals=covered,
         expected_intervals=intervals,
         expected_workers=workers,
