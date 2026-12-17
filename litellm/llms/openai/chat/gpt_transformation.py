@@ -18,6 +18,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm.constants import OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     drops_unsupported_params,
     map_finish_reason,
     require_attributes,
@@ -48,6 +49,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     chat_completion_prompt_cache_breakpoints_for_wire,
+    with_only_content_part_prompt_cache_breakpoints,
     without_prompt_cache_breakpoints,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -80,7 +82,7 @@ from litellm.types.utils import (
 )
 from litellm.utils import convert_to_model_response_object, declared_mid_conversation_system_support
 
-from ..common_utils import OpenAIError, without_cache_control
+from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -576,6 +578,11 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             custom_llm_provider, api_base
         )
 
+    def _keeps_content_part_prompt_cache_breakpoints(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        """Whether a target that does not read OpenAI's full breakpoint dialect still takes a content part's
+        ``prompt_cache_breakpoint`` under drop_params."""
+        return False
+
     def _messages_and_tools_in_cache_mark_dialect(
         self,
         model: str,
@@ -612,6 +619,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             )
         drop_params: Final = _drops_params(litellm_params)
         drops_breakpoints: Final = not reads_breakpoints and drop_params
+        keeps_content_part_breakpoints: Final = drops_breakpoints and self._keeps_content_part_prompt_cache_breakpoints(
+            model, litellm_params
+        )
         renamed: Final = (
             [
                 AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(
@@ -620,6 +630,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
                 for message in messages
             ]
             if reads_breakpoints
+            else [with_only_content_part_prompt_cache_breakpoints(message) for message in messages]
+            if keeps_content_part_breakpoints
             else [without_prompt_cache_breakpoints(message) for message in messages]
             if drops_breakpoints
             else list(messages)
@@ -1093,9 +1105,10 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
             error_details: Final = self._extract_error_from_chunk(chunk)
             if error_details is not None:
                 error_message, error_status_code = error_details
-                raise OpenAIError(
+                raise RelayOnlyBodyOpenAIError(
                     status_code=error_status_code,
                     message=error_message,
+                    body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
                 )
             raw_choices: Final = chunk.get("choices") or []
             if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):

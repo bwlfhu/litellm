@@ -1,7 +1,7 @@
 import asyncio
-import base64
 import copy
 import datetime
+import itertools
 import json
 import os
 import queue
@@ -30,8 +30,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     LiteLLMResponsesTransformationHandler,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.responses.stored_system_prompt import awithout_stored_instructions
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
 
@@ -442,9 +442,13 @@ async def _logged_text_completion(
 ) -> tuple[TextCompletionResponse, _LoggedSuccess, Mapping[str, object]]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _LoggedCallTypes()
-    monkeypatch.setattr(litellm, "callbacks", [recorder])
     response_body: Final = _searched_responses_body("openai/gpt-5.3-codex")
-    request: Final = {"model": "openai/gpt-5.3-codex", "prompt": "ping", "api_key": "test-key"}
+    request: Final = {
+        "model": "openai/gpt-5.3-codex",
+        "prompt": "ping",
+        "api_key": "test-key",
+        "success_callback": [recorder],
+    }
 
     with respx.mock(assert_all_called=True) as router:
         router.post(url__startswith="https://api.openai.com/v1/responses").mock(
@@ -556,6 +560,123 @@ async def test_bridged_chat_stream_keeps_the_upstream_headers_when_its_output_ca
     assert isinstance(logged.complete_streaming_response, ModelResponse)
     assert logged.complete_streaming_response.id == response_body["id"]
     assert logged.payload["hidden_params"]["additional_headers"]["llm_provider-x-request-id"] == "req_upstream"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_params,wire_controls,preserve_instructions",
+    [
+        ({}, {}, False),
+        ({"store": False, "drop_params": True}, {"store": False}, False),
+        ({"extra_body": {"store": False}, "drop_params": True}, {"store": False}, False),
+        ({"store": False, "additional_drop_params": ["store"]}, {}, False),
+        ({"extra_body": {"store": False}, "additional_drop_params": ["store"]}, {}, False),
+        ({"extra_body": {"store": False}, "additional_drop_params": ["extra_body.store"]}, {}, False),
+        ({"extra_body": {"store": False}, "additional_drop_params": ["extra_body"]}, {}, False),
+        ({"extra_body": {"store": None}}, {}, False),
+        ({"store": True}, {"store": True}, False),
+        ({"store": False}, {"store": False}, False),
+        ({"extra_body": {"store": False}}, {"store": False}, False),
+        ({"store": False, "extra_body": {"store": True}}, {"store": True}, False),
+        ({"store": True, "extra_body": {"store": False}}, {"store": False}, False),
+        ({"store": False, "conversation": "conv_prior"}, {"store": False}, False),
+        ({"store": False, "truncation": "auto"}, {"store": False, "truncation": "auto"}, True),
+        ({"previous_response_id": None}, {}, False),
+        ({"previous_response_id": "resp_prior", "additional_drop_params": ["previous_response_id"]}, {}, False),
+        ({"store": True, "truncation": "auto"}, {"store": True, "truncation": "auto"}, True),
+    ],
+)
+async def test_acompletion_system_goes_in_input_unless_truncation_may_cut_it(
+    request_params: dict[str, object],
+    wire_controls: dict[str, object],
+    preserve_instructions: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_body: Final = {
+        "id": "resp_wire",
+        "object": "response",
+        "created_at": 1789788253,
+        "status": "completed",
+        "model": "gpt-6.2-sol",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_wire",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+    }
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=response_body)
+        )
+        await litellm.acompletion(
+            model="openai/responses/gpt-6.2-sol",
+            messages=[{"role": "system", "content": "Stable prefix"}, {"role": "user", "content": "hi"}],
+            api_key="sk-test",
+            cache={"no-cache": True},
+            **request_params,
+        )
+    assert upstream.call_count == 1
+    request_body: Final = json.loads(upstream.calls[0].request.content)
+    assert {
+        key: request_body[key]
+        for key in ("store", "conversation", "previous_response_id", "truncation")
+        if key in request_body
+    } == wire_controls
+    user_input: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    if preserve_instructions:
+        assert request_body["instructions"] == "Stable prefix"
+        assert request_body["input"] == [user_input]
+    else:
+        assert "instructions" not in request_body
+        assert request_body["input"] == [_system_input_item("Stable prefix"), user_input]
+
+
+@pytest.mark.parametrize("request_shape", ["system_only", "json_object", "midturn_system", "marked_system"])
+def test_default_store_preserves_legacy_system_input_exceptions(request_shape: str) -> None:
+    system_message: Final = {"role": "system", "content": "Reply with json"}
+    user_message: Final = {"role": "user", "content": "hi"}
+    system_input: Final = (
+        {
+            "type": "message",
+            "role": "system",
+            "content": [
+                {"type": "input_text", "text": "Reply with json", "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ],
+        }
+        if request_shape == "marked_system"
+        else _system_input_item("Reply with json")
+    )
+    user_input: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    messages: Final = (
+        [system_message]
+        if request_shape == "system_only"
+        else [user_message, system_message]
+        if request_shape == "midturn_system"
+        else [{**system_message, "cache_control": _CACHE_CONTROL}, user_message]
+        if request_shape == "marked_system"
+        else [system_message, user_message]
+    )
+    request: Final = LiteLLMResponsesTransformationHandler().transform_request(
+        model="gpt-6.2-sol",
+        messages=cast(List[AllMessageValues], messages),  # cast-ok: test constructs chat messages as mappings
+        optional_params={"response_format": {"type": "json_object"}} if request_shape == "json_object" else {},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+    assert request["input"] == (
+        [system_input]
+        if request_shape == "system_only"
+        else [user_input, system_input]
+        if request_shape == "midturn_system"
+        else [system_input, user_input]
+    )
 
 
 def test_convert_chat_completion_messages_to_responses_api_image_input():
@@ -1806,7 +1927,7 @@ def test_extract_extra_body_params_reasoning_effort_override():
                 "effort": "high",
                 "summary": {"type": "summary_text"},
             },  # More complete dict in extra_body
-            "previous_response_id": "resp_123",  # Supported param
+            "store": False,  # Supported param
             "custom_param": "will_stay_in_extra_body",  # Unsupported param
         },
     }
@@ -1819,8 +1940,8 @@ def test_extract_extra_body_params_reasoning_effort_override():
         "summary": {"type": "summary_text"},
     }
 
-    # previous_response_id should be extracted to top-level
-    assert result["previous_response_id"] == "resp_123"
+    # store should be extracted to top-level
+    assert result["store"] is False
 
     # extra_body should no longer be in optional_params (it was popped)
     assert "extra_body" not in result
@@ -1900,7 +2021,7 @@ def test_transform_request_json_object_keeps_system_prompt_where_the_json_word_c
             {"role": "system", "content": _JSON_SYSTEM_PROMPT},
             {"role": "user", "content": "List three colors."},
         ],
-        optional_params={"response_format": response_format, "store": False},
+        optional_params={"store": False, "response_format": response_format},
         litellm_params={"custom_llm_provider": "openai"},
         headers={},
         litellm_logging_obj=Mock(),
@@ -1956,10 +2077,7 @@ def test_transform_request_single_char_keys_not_matched():
     assert result.get("previous_response_id") != "should_not_be_previous_response_id"
 
     # Now test that the actual keys DO work correctly
-    optional_params_correct = {
-        "metadata": {"user_id": "123"},
-        "previous_response_id": "resp_abc",
-    }
+    optional_params_correct = {"metadata": {"user_id": "123"}}
 
     result_correct = handler.transform_request(
         model="gpt-4",
@@ -1972,7 +2090,6 @@ def test_transform_request_single_char_keys_not_matched():
 
     # Verify that the correct keys ARE mapped properly
     assert result_correct.get("metadata") == {"user_id": "123"}
-    assert result_correct.get("previous_response_id") == "resp_abc"
 
     print("✓ Single-character keys are not incorrectly matched to metadata/previous_response_id")
 
@@ -2199,6 +2316,146 @@ def test_function_call_done_emits_is_finished():
     assert not result.choices[0].delta.tool_calls, (
         "output_item.done for function_call must not include a duplicate tool_calls delta"
     )
+
+
+def _tool_item(output_index: int, arguments: str) -> dict[str, object]:
+    return {
+        "type": "function_call",
+        "id": f"fc_{output_index}",
+        "call_id": f"call_{output_index}",
+        "name": "simple_add",
+        "arguments": arguments,
+    }
+
+
+def _custom_tool_item(output_index: int, tool_input: str) -> dict[str, object]:
+    return {
+        "type": "custom_tool_call",
+        "id": f"ctc_{output_index}",
+        "call_id": f"call_{output_index}",
+        "name": "apply_patch",
+        "input": tool_input,
+    }
+
+
+def _item_event(event_type: str, output_index: int, item: dict[str, object]) -> dict[str, object]:
+    return {"type": event_type, "output_index": output_index, "item": item}
+
+
+def _tool_added(output_index: int) -> dict[str, object]:
+    return _item_event("response.output_item.added", output_index, _tool_item(output_index, ""))
+
+
+def _tool_arguments_delta(output_index: int, delta: str) -> dict[str, object]:
+    return {"type": "response.function_call_arguments.delta", "output_index": output_index, "delta": delta}
+
+
+def _tool_arguments_done(output_index: int, arguments: str) -> dict[str, object]:
+    return {"type": "response.function_call_arguments.done", "output_index": output_index, "arguments": arguments}
+
+
+def _tool_item_done(output_index: int, arguments: str) -> dict[str, object]:
+    return _item_event("response.output_item.done", output_index, _tool_item(output_index, arguments))
+
+
+def _custom_tool_added(output_index: int) -> dict[str, object]:
+    return _item_event("response.output_item.added", output_index, _custom_tool_item(output_index, ""))
+
+
+def _custom_tool_input_delta(output_index: int, delta: str) -> dict[str, object]:
+    return {"type": "response.custom_tool_call_input.delta", "output_index": output_index, "delta": delta}
+
+
+def _custom_tool_input_done(output_index: int, tool_input: str) -> dict[str, object]:
+    return {"type": "response.custom_tool_call_input.done", "output_index": output_index, "input": tool_input}
+
+
+def _custom_tool_item_done(output_index: int, tool_input: str) -> dict[str, object]:
+    return _item_event("response.output_item.done", output_index, _custom_tool_item(output_index, tool_input))
+
+
+_ADD_5_7: Final = '{"a":5,"b":7}'
+_ADD_1_2: Final = '{"a":1,"b":2}'
+_PATCH: Final = "*** Begin Patch\n*** End Patch"
+
+
+@pytest.mark.parametrize(
+    "events, expected_arguments",
+    [
+        pytest.param(
+            [_tool_added(1), _tool_arguments_done(1, _ADD_5_7), _tool_item_done(1, _ADD_5_7)],
+            {0: _ADD_5_7},
+            id="arguments_only_in_done_events",
+        ),
+        pytest.param(
+            [_tool_added(0), _tool_item_done(0, _ADD_5_7)],
+            {0: _ADD_5_7},
+            id="arguments_only_in_output_item_done",
+        ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, '{"a":5,'),
+                _tool_arguments_delta(0, '"b":7}'),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="streamed_deltas_are_not_repeated_by_done_events",
+        ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, _ADD_5_7),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+                _tool_added(1),
+                _tool_arguments_done(1, _ADD_1_2),
+                _tool_item_done(1, _ADD_1_2),
+            ],
+            {0: _ADD_5_7, 1: _ADD_1_2},
+            id="one_call_with_deltas_and_one_without",
+        ),
+        pytest.param(
+            [_custom_tool_added(0), _custom_tool_input_done(0, _PATCH), _custom_tool_item_done(0, _PATCH)],
+            {0: _PATCH},
+            id="custom_tool_input_only_in_done_events",
+        ),
+        pytest.param(
+            [_custom_tool_added(0), _custom_tool_item_done(0, _PATCH)],
+            {0: _PATCH},
+            id="custom_tool_input_only_in_output_item_done",
+        ),
+        pytest.param(
+            [
+                _custom_tool_added(0),
+                _custom_tool_input_delta(0, _PATCH),
+                _custom_tool_input_done(0, _PATCH),
+                _custom_tool_item_done(0, _PATCH),
+            ],
+            {0: _PATCH},
+            id="custom_tool_streamed_input_is_not_repeated_by_done_events",
+        ),
+    ],
+)
+def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_them(
+    events: list[dict[str, object]], expected_arguments: dict[int, str]
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    chunks: Final = [iterator.chunk_parser(event) for event in events]
+    tool_call_deltas: Final = list(
+        itertools.chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in chunks)
+    )
+
+    assembled: Final = {
+        index: "".join(tc.function.arguments or "" for tc in tool_call_deltas if tc.index == index)
+        for index in {tc.index for tc in tool_call_deltas}
+    }
+    assert assembled == expected_arguments
 
 
 def test_text_plus_tool_calls_sequence():
@@ -4216,7 +4473,7 @@ def test_non_streamed_tool_turn_hands_messages_clients_every_reasoning_item(
         request_data={"model": "gpt-5.4-nano"},
         messages=[{"role": "user", "content": "Oslo or Lyon?"}],
         optional_params={},
-        litellm_params={"custom_llm_provider": "azure"},
+        litellm_params={"custom_llm_provider": "chatgpt"},
         encoding=Mock(),
     )
 
@@ -5842,267 +6099,33 @@ def _system_input_item(text: str) -> dict[str, object]:
     return {"type": "message", "role": "system", "content": [{"type": "input_text", "text": text}]}
 
 
-def _stored_chain(*items: dict[str, object]) -> dict[str, object]:
-    return {"object": "list", "data": list(items), "first_id": "msg_1", "last_id": "msg_2", "has_more": False}
-
-
-_STORED_USER_TURN: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stored_chain", "sent_instructions"),
+    "request_params",
     [
-        (httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN)), None),
-        (
-            httpx.Response(200, json=_stored_chain(_system_input_item("Older prefix"), _STORED_USER_TURN)),
-            "Stable prefix",
-        ),
-        (httpx.Response(200, json=_stored_chain(_STORED_USER_TURN)), "Stable prefix"),
-        (
-            httpx.Response(404, json={"error": {"message": "Response not found", "type": "invalid_request_error"}}),
-            "Stable prefix",
-        ),
+        {"previous_response_id": "resp_prior"},
+        {"extra_body": {"previous_response_id": "resp_prior"}},
+        {"previous_response_id": "resp_prior", "drop_params": True},
+        {"previous_response_id": ""},
     ],
 )
-async def test_acompletion_follow_up_sends_the_system_prompt_only_when_the_stored_chain_lacks_it(
-    stored_chain: httpx.Response, sent_instructions: str | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    response_body: Final = {
-        "id": "resp_wire",
-        "object": "response",
-        "created_at": 1789788253,
-        "status": "completed",
-        "model": "gpt-6.2-sol",
-        "output": [
-            {
-                "type": "message",
-                "id": "msg_wire",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
-            }
-        ],
-        "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
-    }
-    with respx.mock(assert_all_called=True) as router:
-        chain: Final = router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(
-            return_value=stored_chain
-        )
-        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
-            return_value=httpx.Response(200, json=response_body)
-        )
-        response: Final = await litellm.acompletion(
-            model="openai/responses/gpt-6.2-sol",
-            messages=[{"role": "system", "content": "Stable prefix"}, {"role": "user", "content": "again"}],
-            api_key="sk-test",
-            cache={"no-cache": True},
-            previous_response_id="resp_prior",
-        )
-    assert dict(chain.calls[0].request.url.params) == {"order": "asc", "limit": "20"}
-    assert chain.calls[0].request.headers["authorization"] == "Bearer sk-test"
-    assert json.loads(upstream.calls[0].request.content) == {
-        "model": "gpt-6.2-sol",
-        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "again"}]}],
-        "previous_response_id": "resp_prior",
-        **({"instructions": sent_instructions} if sent_instructions else {}),
-    }
-    assert response.choices[0].message.content == "ok"
-
-
-class _FinishedCalls(CustomLogger):
-    def __init__(self) -> None:
-        super().__init__()
-        self.call_types: Final[list[object]] = []
-
-    async def async_log_success_event(
-        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
-    ) -> None:
-        self.call_types.append(kwargs.get("call_type"))
-
-    async def async_log_failure_event(
-        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
-    ) -> None:
-        self.call_types.append(kwargs.get("call_type"))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stored_chain",
-    [
-        httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN)),
-        httpx.Response(404, json={"error": {"message": "Response not found", "type": "invalid_request_error"}}),
-    ],
-)
-@pytest.mark.parametrize("no_log", [False, True])
-async def test_acompletion_follow_up_never_logs_the_stored_chain_lookup_as_a_call(
-    stored_chain: httpx.Response, no_log: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    finished: Final = _FinishedCalls()
-    monkeypatch.setattr(litellm, "callbacks", [finished])
-    response_body: Final = {
-        "id": "resp_wire",
-        "object": "response",
-        "created_at": 1789788253,
-        "status": "completed",
-        "model": "gpt-6.2-sol",
-        "output": [
-            {
-                "type": "message",
-                "id": "msg_wire",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
-            }
-        ],
-        "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
-    }
-    with respx.mock(assert_all_called=True) as router:
-        router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(return_value=stored_chain)
-        router.post("https://api.openai.com/v1/responses").mock(return_value=httpx.Response(200, json=response_body))
-        await litellm.acompletion(
-            model="openai/responses/gpt-6.2-sol",
-            messages=[{"role": "system", "content": "Stable prefix"}, {"role": "user", "content": "again"}],
-            api_key="sk-test",
-            cache={"no-cache": True},
-            previous_response_id="resp_prior",
-            **({"no-log": True} if no_log else {}),
-        )
-        await asyncio.sleep(0.5)
-    assert finished.call_types == ([] if no_log else ["acompletion"])
-
-
-@pytest.mark.asyncio
-async def test_follow_up_with_truncation_auto_keeps_instructions_without_reading_the_stored_chain(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    request: Final = {
-        "instructions": "Stable prefix",
-        "previous_response_id": "resp_prior",
-        "truncation": "auto",
-        "custom_llm_provider": "openai",
-        "api_key": "sk-test",
-    }
-    with respx.mock(assert_all_called=False) as router:
-        chain: Final = router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(
-            return_value=httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN))
-        )
-        sent: Final = await awithout_stored_instructions(request)
-    assert not chain.called
-    assert sent == request
-
-
-def _litellm_response_id(provider: str, upstream_id: str) -> str:
-    return "resp_" + base64.b64encode(
-        f"litellm:custom_llm_provider:{provider};model_id:deployment-1;response_id:{upstream_id}".encode()
-    ).decode()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("previous_response_id", "lookups", "sent_instructions"),
-    [
-        (_litellm_response_id("openai", "resp_prior"), 1, None),
-        (_litellm_response_id("openrouter", "resp_prior"), 0, "Stable prefix"),
-        (_litellm_response_id("openai", _litellm_response_id("openrouter", "resp_prior")), 0, "Stable prefix"),
-    ],
-)
-async def test_follow_up_reads_the_stored_chain_only_from_the_provider_of_the_request(
-    previous_response_id: str, lookups: int, sent_instructions: str | None, monkeypatch: pytest.MonkeyPatch
+async def test_acompletion_rejects_previous_response_id_before_calling_the_provider(
+    request_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock(assert_all_called=False) as router:
-        own_provider: Final = router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(
-            return_value=httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN))
-        )
-        anywhere_else: Final = router.route().mock(return_value=httpx.Response(200, json=_stored_chain()))
-        sent: Final = await awithout_stored_instructions(
-            {
-                "instructions": "Stable prefix",
-                "previous_response_id": previous_response_id,
-                "custom_llm_provider": "openai",
-                "api_key": "sk-test",
-            }
-        )
-    assert (len(own_provider.calls), len(anywhere_else.calls)) == (lookups, 0)
-    assert sent.get("instructions") == sent_instructions
-
-
-@pytest.mark.asyncio
-async def test_follow_up_reads_the_stored_chain_with_the_timeout_and_extra_headers_of_the_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    with respx.mock(assert_all_called=True) as router:
-        chain: Final = router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(
-            return_value=httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN))
-        )
-        await awithout_stored_instructions(
-            {
-                "instructions": "Stable prefix",
-                "previous_response_id": "resp_prior",
-                "custom_llm_provider": "openai",
-                "api_key": "sk-test",
-                "timeout": 7.5,
-                "extra_headers": {"x-gateway-auth": "gateway-secret"},
-            }
-        )
-    lookup: Final = chain.calls[0].request
-    assert lookup.extensions["timeout"] == {"connect": 7.5, "read": 7.5, "write": 7.5, "pool": 7.5}
-    assert lookup.headers["x-gateway-auth"] == "gateway-secret"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("instructions", "sent_instructions"),
-    [
-        ("Stable prefix\nAnswer in French", "Answer in French"),
-        ("Stable prefix and more", "Stable prefix and more"),
-    ],
-)
-async def test_follow_up_keeps_only_the_instructions_the_stored_chain_lacks(
-    instructions: str, sent_instructions: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    with respx.mock(assert_all_called=True) as router:
-        router.get("https://api.openai.com/v1/responses/resp_prior/input_items").mock(
-            return_value=httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN))
-        )
-        sent: Final = await awithout_stored_instructions(
-            {
-                "instructions": instructions,
-                "previous_response_id": "resp_prior",
-                "custom_llm_provider": "openai",
-                "api_key": "sk-test",
-            }
-        )
-    assert sent.get("instructions") == sent_instructions
-
-
-@pytest.mark.asyncio
-async def test_follow_up_reads_the_stored_chain_of_an_azure_deployment_with_its_ad_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    with respx.mock(assert_all_called=True) as router:
-        chain: Final = router.get(url__regex=r"https://qa\.openai\.azure\.com/.*responses/resp_prior/input_items.*").mock(
-            return_value=httpx.Response(200, json=_stored_chain(_system_input_item("Stable prefix"), _STORED_USER_TURN))
-        )
-        sent: Final = await awithout_stored_instructions(
-            {
-                "instructions": "Stable prefix",
-                "previous_response_id": "resp_prior",
-                "custom_llm_provider": "azure",
-                "api_base": "https://qa.openai.azure.com",
-                "api_version": "2025-03-01-preview",
-                "azure_ad_token": "ad-token",
-            }
-        )
-    assert chain.calls[0].request.headers["authorization"] == "Bearer ad-token"
-    assert "instructions" not in sent
+        upstream: Final = router.route().mock(return_value=httpx.Response(500))
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.acompletion(
+                model="openai/responses/gpt-6.2-sol",
+                messages=[{"role": "system", "content": "Stable prefix"}, {"role": "user", "content": "again"}],
+                api_key="sk-test",
+                cache={"no-cache": True},
+                **request_params,
+            )
+    assert not upstream.called
+    assert rejected.value.status_code == 400
+    assert "/v1/responses" in rejected.value.message
 
 
 @pytest.mark.parametrize(
@@ -6817,79 +6840,6 @@ def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
     ]
 
 
-@pytest.mark.parametrize("continuation", [{"previous_response_id": "resp_prior"}])
-@pytest.mark.parametrize("location", ["optional", "extra_body", "litellm"])
-def test_chained_turn_keeps_leading_system_strings_in_instructions(
-    continuation: dict[str, str], location: str
-) -> None:
-    copied_continuation: Final = copy.deepcopy(continuation)
-    optional: Final = (
-        copied_continuation
-        if location == "optional"
-        else {"extra_body": copied_continuation}
-        if location == "extra_body"
-        else {}
-    )
-    params: Final = {"custom_llm_provider": "openai", **(copied_continuation if location == "litellm" else {})}
-    request: Final = _bridged_transform_request(
-        "gpt-6.2-sol",
-        [
-            {"role": "system", "content": "Be brief."},
-            {"role": "system", "content": "Be helpful."},
-            {"role": "user", "content": "hi"},
-        ],
-        params,
-        optional,
-    )
-    assert request["instructions"] == "Be brief. Be helpful."
-    assert request["input"] == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
-
-
-@pytest.mark.parametrize("location", ["optional", "extra_body"])
-def test_unforwarded_conversation_still_sends_system_as_cacheable_input(location: str) -> None:
-    conversation: Final = {"conversation": "conv_prior"}
-    request: Final = _bridged_transform_request(
-        "gpt-6.2-sol",
-        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
-        {"custom_llm_provider": "openai"},
-        conversation if location == "optional" else {"extra_body": conversation},
-    )
-    assert "conversation" not in request, request
-    assert request.get("instructions") is None, request
-    assert request["input"] == [
-        _system_input_item("Be brief."),
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-    ]
-
-
-@pytest.mark.parametrize(
-    "store_params",
-    [
-        {"store": None},
-        {"store": True},
-        {"store": "false"},
-        {"store": False, "extra_body": {"store": True}},
-        {"store": False, "extra_body": {"store": None}},
-        {"store": False},
-        {"store": True, "extra_body": {"store": False}},
-    ],
-)
-def test_system_prompt_goes_in_cacheable_input_whatever_store_is_sent(store_params: dict[str, object]) -> None:
-    request: Final = _bridged_transform_request(
-        "gpt-6.2-sol",
-        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
-        {"custom_llm_provider": "openai"},
-        {key: value for key, value in store_params.items() if value is not None or key == "extra_body"}
-        if store_params != {"store": None}
-        else {"store": None},
-    )
-    assert request.get("instructions") is None, request
-    assert request["input"] == [
-        _system_input_item("Be brief."),
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-    ]
-
-
 @pytest.mark.parametrize("location", ["optional", "extra_body", "litellm", "litellm_extra_body"])
 def test_auto_truncation_keeps_system_prompt_in_instructions(location: str) -> None:
     truncation: Final = {"truncation": "auto"}
@@ -6908,7 +6858,7 @@ def test_auto_truncation_keeps_system_prompt_in_instructions(location: str) -> N
     assert request["input"] == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
 
 
-@pytest.mark.parametrize("continuation", [{}, {"previous_response_id": "resp_prior"}])
+@pytest.mark.parametrize("continuation", [{}, {"truncation": "auto"}])
 def test_explicit_instructions_are_preserved(continuation: dict[str, str]) -> None:
     request: Final = _bridged_transform_request(
         "gpt-6.2-sol",
@@ -7715,3 +7665,85 @@ def test_stream_structured_output_drops_text_after_first_message_item(
     content: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
     assert content == expected_content
     assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "forwards"),
+    [
+        ("meta/muse-ember-1.0", "vertex_ai", True),
+        ("gemini-4-argon", "vertex_ai", False),
+        ("muse-ember-1.0", "openai", False),
+    ],
+)
+def test_transform_request_forwards_vertex_credentials_only_for_vertex_muse_models(
+    model: str, custom_llm_provider: str, forwards: bool
+) -> None:
+    credentials: Final = {
+        "vertex_project": "unit-project",
+        "vertex_location": "europe-west4",
+        "vertex_credentials": "{}",
+    }
+    request: Final = LiteLLMResponsesTransformationHandler().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(credentials),
+        litellm_params={"custom_llm_provider": custom_llm_provider},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+
+    assert {key: request.get(key) for key in credentials} == (
+        credentials if forwards else dict.fromkeys(credentials)
+    )
+
+
+_USER_HI: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+_WIRE_RESPONSE: Final = {
+    "id": "resp_wire",
+    "object": "response",
+    "created_at": 1789788253,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_wire",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("length", "moves_to_input"),
+    [(RESPONSES_INSTRUCTIONS_MAX_LENGTH, False), (RESPONSES_INSTRUCTIONS_MAX_LENGTH + 1, True)],
+    ids=["at_limit_stays_in_instructions", "over_limit_goes_in_input"],
+)
+async def test_truncation_auto_sends_a_system_prompt_too_long_for_instructions_as_a_system_input_item(
+    length: int, moves_to_input: bool, sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    prompt: Final = "a" * length
+    call: Final = {
+        "model": "openai/responses/gpt-6.2-sol",
+        "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": "hi"}],
+        "api_key": "sk-test",
+        "extra_body": {"truncation": "auto"},
+    }
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_WIRE_RESPONSE)
+        )
+        if sync:
+            litellm.completion(**call)
+        else:
+            await litellm.acompletion(**call)
+    (call_sent,) = upstream.calls
+    sent: Final = json.loads(call_sent.request.content)
+    expected: Final = (None, [_system_input_item(prompt), _USER_HI]) if moves_to_input else (prompt, [_USER_HI])
+    assert (sent.get("instructions"), sent["input"]) == expected

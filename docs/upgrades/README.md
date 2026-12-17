@@ -1,6 +1,6 @@
 # LiteLLM 升级运行指南
 
-当前版本见 [生产基线](../../CURRENT_BASELINE.md)，本次执行记录见 [v1.111.1 发布记录](v1.111.1/PRODUCTION_RELEASE.zh-CN.md)。旧版本发布资料可从 Git 历史查询，主机存储运维资料独立保存在相邻的 `server-operations` 目录
+当前版本见 [生产基线](../../CURRENT_BASELINE.md)，本次执行记录见 [v1.112.3 发布记录](v1.112.3/PRODUCTION_RELEASE.zh-CN.md)。上一版本见 [v1.111.1 发布记录](v1.111.1/PRODUCTION_RELEASE.zh-CN.md)，主机存储运维资料独立保存在相邻的 `server-operations` 目录
 
 升级从官方稳定 tag 开始，逐项比较生产定制和上游实现。官方已覆盖的行为沿用上游，只合入仍有实际用途的差异。核对默认分支、实际生产配置和运行镜像，不能仅依赖旧 Helm values
 

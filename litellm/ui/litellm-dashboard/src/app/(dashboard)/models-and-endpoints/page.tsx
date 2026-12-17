@@ -1,7 +1,10 @@
 "use client";
 
+import { Page, PageContent } from "@/components/shared/Page";
+import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
+
 import { useMemo, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Network, RefreshCw } from "lucide-react";
 import { parseAsString, useQueryStates } from "nuqs";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ParseKeys } from "i18next";
@@ -13,7 +16,6 @@ import { useUrlTab } from "@/hooks/useUrlTab";
 import { all_admin_roles, internalUserRoles } from "@/utils/roles";
 import { autoRouterCreationScope, canCreateModels } from "@/utils/modelPermissions";
 import BetaBadge from "@/components/BetaBadge";
-import DecisionModelsBanner from "@/components/molecules/DecisionModelsBanner";
 import ModelInfoView from "@/components/model_info_view";
 import TeamInfoView from "@/components/team/TeamInfo";
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
@@ -190,20 +192,17 @@ export default function ModelsAndEndpointsPage() {
   }
 
   return (
-    <div className="mx-4">
-      <div className="mt-2 flex w-full flex-col gap-2 p-8">
-        <div className="mb-4 flex items-center justify-between">
-          <div>
-            <h2 className="text-lg font-semibold">{t("modelsAndEndpoints.page.title")}</h2>
-            {isAdmin ? (
-              <p className="text-sm text-muted-foreground">{t("modelsAndEndpoints.page.adminDescription")}</p>
-            ) : (
-              <p className="text-sm text-muted-foreground">{t("modelsAndEndpoints.page.userDescription")}</p>
-            )}
-          </div>
-        </div>
-
-        {!isViewOnly && <DecisionModelsBanner />}
+    <Page>
+      <PageContent>
+        <PageHeader>
+          <PageHeaderTitle>
+            <Network />
+            {t("modelsAndEndpoints.page.title")}
+          </PageHeaderTitle>
+          <PageHeaderDescription>
+            {t(isAdmin ? "modelsAndEndpoints.page.adminDescription" : "modelsAndEndpoints.page.userDescription")}
+          </PageHeaderDescription>
+        </PageHeader>
 
         {modelId ? (
           <ModelInfoView
@@ -217,7 +216,7 @@ export default function ModelsAndEndpointsPage() {
             modelAccessGroups={availableModelAccessGroups}
           />
         ) : (
-          <Tabs value={activeKey} onValueChange={handleTabChange}>
+          <Tabs value={activeKey} onValueChange={handleTabChange} className="gap-6">
             <div className="flex min-w-0 flex-nowrap items-center gap-3 border-b">
               <div className="no-scrollbar scroll-fade-e -mb-1.5 min-w-0 flex-1 overflow-x-auto pb-1.5">
                 <TabsList variant="line" className="w-max justify-start">
@@ -250,14 +249,14 @@ export default function ModelsAndEndpointsPage() {
             {visibleSlugs.map((slug) => {
               const key = slug || BASE_TAB_KEY;
               return (
-                <TabsContent key={key} value={key} className="pt-4">
+                <TabsContent key={key} value={key}>
                   {renderPanel(key)}
                 </TabsContent>
               );
             })}
           </Tabs>
         )}
-      </div>
-    </div>
+      </PageContent>
+    </Page>
   );
 }
