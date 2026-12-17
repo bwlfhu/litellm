@@ -307,6 +307,9 @@ class UserAPIKeyAuthExceptionHandler:
                     requester_ip,
                     extra=log_extra,
                 )
+            from litellm.proxy.observability.forwarding_middleware import denied
+
+            denied(final_exception.code, final_exception.type)
             raise final_exception
 
     _handle_authentication_error = handle_authentication_error

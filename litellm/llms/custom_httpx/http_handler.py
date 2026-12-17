@@ -40,6 +40,7 @@ from litellm.constants import (
     DEFAULT_SSL_CIPHERS,
     HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS,
 )
+from litellm.litellm_core_utils.forwarding import forwarding_hooks
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
@@ -808,7 +809,7 @@ class AsyncHTTPHandler:
         if self.transport is not None:
             return httpx.AsyncClient(
                 transport=self.transport,
-                event_hooks=event_hooks,
+                event_hooks=forwarding_hooks(event_hooks),
                 timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
                 headers=get_default_headers(),
                 cookies=blocked_cookie_jar(),
@@ -850,7 +851,7 @@ class AsyncHTTPHandler:
             if trust_env
             else None,
             limits=limits,
-            event_hooks=event_hooks,
+            event_hooks=forwarding_hooks(event_hooks),
             timeout=timeout,
             verify=ssl_config,
             cert=cert,

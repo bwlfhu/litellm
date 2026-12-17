@@ -5047,6 +5047,10 @@ class _Driver:
         error: BaseException,
     ) -> Mapping[str, object]:
         # What litellm's failure logging read, before the attempt helper's `except` wrote on it.
+        from litellm.litellm_core_utils.forwarding import observation
+
+        if isinstance(error, Exception) and (trace := observation.get()) is not None:
+            trace.failed(error)
         detail: Final = str(error)
         if call is not None:
             _log_attempt(self._plan, call.model_name, error)

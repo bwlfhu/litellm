@@ -1,0 +1,282 @@
+import hashlib
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from itertools import groupby
+from typing import Final, Literal, TypeAlias
+
+from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException
+
+from litellm import exceptions
+from litellm.litellm_core_utils.forwarding import Deployment
+from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
+
+WINDOW: Final = 600
+GRACE: Final = 120
+RETENTION: Final = 7 * 86400
+HEARTBEAT: Final = 30
+Kind: TypeAlias = Literal["success", "failure", "excluded", "unknown"]
+Stage: TypeAlias = Literal[
+    "auth", "input", "gateway", "router", "upstream", "transport", "stream", "client", "cache", "unknown"
+]
+Reason: TypeAlias = Literal[
+    "completed",
+    "authentication",
+    "permission",
+    "budget",
+    "caller_limit",
+    "invalid_input",
+    "context_length",
+    "content_policy",
+    "cancelled",
+    "cache_hit",
+    "capacity",
+    "gateway_error",
+    "conversion",
+    "cooldown",
+    "router_limit",
+    "no_deployment",
+    "credentials",
+    "balance",
+    "upstream_limit",
+    "upstream_http",
+    "network",
+    "timeout",
+    "interrupted",
+    "unattributed",
+]
+
+
+class Result(BaseModel, frozen=True):
+    kind: Kind
+    stage: Stage
+    reason: Reason
+    status: int | None = None
+
+
+SUCCESS: Final = Result(kind="success", stage="upstream", reason="completed")
+UNKNOWN: Final = Result(kind="unknown", stage="unknown", reason="unattributed")
+INTERRUPTED: Final = Result(kind="failure", stage="stream", reason="interrupted")
+CANCELLED: Final = Result(kind="excluded", stage="client", reason="cancelled")
+CACHED: Final = Result(kind="excluded", stage="cache", reason="cache_hit")
+CAPACITY: Final = Result(kind="failure", stage="gateway", reason="capacity")
+INVALID: Final = Result(kind="excluded", stage="input", reason="invalid_input")
+
+
+def upstream(status: int | None, error: Exception | None) -> Result:
+    if isinstance(error, exceptions.ContextWindowExceededError):
+        return Result(kind="excluded", stage="input", reason="context_length", status=status)
+    if isinstance(error, (exceptions.ContentPolicyViolationError, exceptions.RejectedRequestError)):
+        return Result(kind="excluded", stage="input", reason="content_policy", status=status)
+    if isinstance(error, (exceptions.CallerCredentialRateLimitError, exceptions.CallerCredentialAuthenticationError)):
+        return caller(429 if isinstance(error, exceptions.CallerCredentialRateLimitError) else 401)
+    if isinstance(error, (TimeoutError, exceptions.Timeout)) or status == 408:
+        return Result(kind="failure", stage="transport", reason="timeout", status=status)
+    if status is None or isinstance(error, exceptions.APIConnectionError):
+        return Result(kind="failure", stage="transport", reason="network", status=status)
+    if isinstance(error, exceptions.PaymentRequiredError) or status == 402:
+        return Result(kind="failure", stage="upstream", reason="balance", status=status)
+    if status in (401, 403):
+        return Result(kind="failure", stage="upstream", reason="credentials", status=status)
+    if status == 429:
+        return Result(kind="failure", stage="upstream", reason="upstream_limit", status=status)
+    if status >= 500:
+        return Result(kind="failure", stage="upstream", reason="upstream_http", status=status)
+    if isinstance(error, exceptions.APIResponseValidationError):
+        return Result(kind="failure", stage="gateway", reason="conversion", status=status)
+    if 200 <= status < 300 and error is None:
+        return SUCCESS
+    return Result(kind="unknown", stage="upstream", reason="unattributed", status=status)
+
+
+def caller(status: int, category: str = "") -> Result:
+    if category == "budget_exceeded":
+        return Result(kind="excluded", stage="auth", reason="budget")
+    if status == 429:
+        return Result(kind="excluded", stage="auth", reason="caller_limit")
+    if status in (401, 403) or category.endswith("_model_access_denied"):
+        return Result(kind="excluded", stage="auth", reason="permission" if status == 403 else "authentication")
+    if status in (400, 413, 422):
+        return INVALID
+    if status >= 500:
+        return Result(kind="failure", stage="gateway", reason="gateway_error")
+    return UNKNOWN
+
+
+def rejection(error: Exception, routed: bool) -> Result:
+    if isinstance(error, RouterRateLimitError):
+        return Result(
+            kind="failure", stage="router", reason="cooldown" if error.all_deployments_in_cooldown else "router_limit"
+        )
+    if isinstance(error, RouterRateLimitErrorBasic):
+        return Result(kind="failure", stage="router", reason="no_deployment")
+    if isinstance(error, exceptions.BudgetExceededError):
+        return caller(422, "budget_exceeded")
+    if isinstance(
+        error,
+        (
+            exceptions.ContextWindowExceededError,
+            exceptions.ContentPolicyViolationError,
+            exceptions.RejectedRequestError,
+            exceptions.Timeout,
+            TimeoutError,
+        ),
+    ):
+        return upstream(None, error)
+    if isinstance(error, (exceptions.BadRequestError, exceptions.InvalidRequestError)):
+        return INVALID
+    if isinstance(error, HTTPException) and not routed:
+        return caller(error.status_code)
+    if isinstance(error, exceptions.RateLimitError) and not routed:
+        return caller(429)
+    if isinstance(error, (exceptions.ServiceUnavailableError, exceptions.InternalServerError)):
+        return Result(kind="failure", stage="gateway", reason="gateway_error")
+    return UNKNOWN
+
+
+class Label(BaseModel, frozen=True):
+    id: str = Field(pattern=r"^[0-9a-f]{24}$")
+    name: str = Field(pattern=r"^(model|channel|deployment)-[0-9a-f]{10}$")
+
+
+def label(prefix: str, value: str | None) -> Label | None:
+    if not value:
+        return None
+    digest: Final = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:24]
+    return Label(id=digest, name=f"{prefix}-{digest[:10]}")
+
+
+class Dimensions(BaseModel, frozen=True):
+    model: Label | None
+    channel: Label | None
+    deployment: Label | None
+
+
+def dimensions(model: str | None, target: Deployment | None) -> Dimensions:
+    return Dimensions(
+        model=label("model", model),
+        channel=label("channel", target.channel if target else None),
+        deployment=label("deployment", target.identifier if target else None),
+    )
+
+
+class Metric(BaseModel, frozen=True):
+    unit: Literal["request", "attempt"]
+    dimensions: Dimensions
+    result: Result
+
+
+class Breakdown(BaseModel, frozen=True):
+    result: Result
+    count: int
+
+
+class Counts(BaseModel, frozen=True):
+    total: int
+    success: int
+    failure: int
+    excluded: int
+    unknown: int
+    valid: int
+    error_rate_pct: float | None
+    breakdown: tuple[Breakdown, ...]
+
+
+class Group(BaseModel, frozen=True):
+    dimensions: Dimensions
+    counts: Counts
+
+
+class Window(BaseModel, frozen=True):
+    start: datetime
+    end: datetime
+    as_of: datetime
+    complete_after: datetime
+    version: Literal["forwarding.v1"] = "forwarding.v1"
+    coverage: Literal["open", "settling", "missing", "partial", "unknown", "complete"]
+    complete: bool
+    covered_intervals: int
+    expected_intervals: int
+    expected_workers: int
+    requests: Counts
+    attempts: Counts
+    request_groups: tuple[Group, ...]
+    attempt_groups: tuple[Group, ...]
+
+
+class Report(BaseModel, frozen=True):
+    retention_seconds: int = RETENTION
+    windows: tuple[Window, ...]
+
+
+def _counts(rows: Mapping[Metric, int]) -> Counts:
+    def count(kind: Kind) -> int:
+        return sum(number for metric, number in rows.items() if metric.result.kind == kind)
+
+    success, failure = count("success"), count("failure")
+    valid: Final = success + failure
+    results: Final = frozenset(metric.result for metric in rows)
+    return Counts(
+        total=sum(rows.values()),
+        success=success,
+        failure=failure,
+        excluded=count("excluded"),
+        unknown=count("unknown"),
+        valid=valid,
+        error_rate_pct=round(100 * failure / valid, 2) if valid else None,
+        breakdown=tuple(
+            Breakdown(result=result, count=sum(number for metric, number in rows.items() if metric.result == result))
+            for result in sorted(results, key=Result.model_dump_json)
+            if result.kind != "success"
+        ),
+    )
+
+
+def _groups(rows: Mapping[Metric, int]) -> tuple[Group, ...]:
+    ordered: Final = sorted(rows, key=lambda metric: metric.dimensions.model_dump_json())
+    return tuple(
+        Group(dimensions=key, counts=_counts({metric: rows[metric] for metric in metrics}))
+        for key, metrics in groupby(ordered, key=lambda metric: metric.dimensions)
+    )
+
+
+def _utc(seconds: float) -> datetime:
+    return datetime.fromtimestamp(seconds, tz=timezone.utc)
+
+
+def summarize(start: int, now: float, fields: Mapping[str, int], workers: int) -> Window:
+    rows: Final = {Metric.model_validate_json(key): value for key, value in fields.items() if key.startswith("{")}
+    requests: Final = {key: value for key, value in rows.items() if key.unit == "request"}
+    attempts: Final = {key: value for key, value in rows.items() if key.unit == "attempt"}
+    intervals: Final = WINDOW // HEARTBEAT
+    covered: Final = sum(sum(key.startswith(f"hb:{slot}:") for key in fields) >= workers for slot in range(intervals))
+    end: Final = start + WINDOW
+    totals, attempts_total = _counts(requests), _counts(attempts)
+    coverage: Final = (
+        "open"
+        if now < end
+        else "missing"
+        if not fields
+        else "settling"
+        if now < end + GRACE
+        else "partial"
+        if covered < intervals or "gap" in fields
+        else "unknown"
+        if totals.unknown or attempts_total.unknown
+        else "complete"
+    )
+    return Window(
+        start=_utc(start),
+        end=_utc(end),
+        as_of=_utc(now),
+        complete_after=_utc(end + GRACE),
+        coverage=coverage,
+        complete=coverage == "complete",
+        covered_intervals=covered,
+        expected_intervals=intervals,
+        expected_workers=workers,
+        requests=totals,
+        attempts=attempts_total,
+        request_groups=_groups(requests),
+        attempt_groups=_groups(attempts),
+    )

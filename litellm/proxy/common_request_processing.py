@@ -3882,6 +3882,10 @@ class ProxyBaseLLMRequestProcessing:
 
         try:
             ### ROUTE THE REQUEST ###
+            from litellm.proxy.observability.forwarding_middleware import mark, routing
+            from litellm.proxy.observability.forwarding_quality import CACHED
+
+            routing(self.data.get("model"), llm_router.registry().names(kind="group_set") if llm_router else frozenset())
             # Do not change this - it should be a constant time fetch - ALWAYS
             llm_call: Final = await route_request(
                 data=self.data,
@@ -3917,6 +3921,8 @@ class ProxyBaseLLMRequestProcessing:
         _exception_raised = False
         try:
             hidden_params = get_hidden_params_dict(response)
+            if hidden_params.get("cache_hit") is True or _is_cache_hit(logging_obj):
+                mark(CACHED)
             model_id: Final = self._get_model_id_from_response(hidden_params, self.data)
 
             cache_key, api_base, response_cost = (

@@ -462,6 +462,9 @@ def update_kwargs_with_deployment(
     access_groups: Final = model_info.get("access_groups")
     model_id: Final = model_info.get("id")
     first_group: Final = access_groups[0] if isinstance(access_groups, list) and access_groups else None
+    from litellm.litellm_core_utils.forwarding import selected
+
+    selected(model_group, first_group, model_id, deployment_api_base)
     has_channel: Final = isinstance(first_group, str) and bool(first_group)
     if model_id is not None and isinstance(model_group, str) and has_channel:
         kwargs["_litellm_routing_stats_metadata"] = {  # rebind-ok: callback snapshot

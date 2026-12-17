@@ -25,6 +25,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.forwarding import Deployment, observation
 
 _PREFIX: Final = "litellm:routing-stats:v2"
 _BUCKET_SECONDS: Final = 60
@@ -119,11 +120,13 @@ class RoutingStatsStore:
     def __init__(self, redis_cache: RedisCache) -> None:
         self.redis_cache = redis_cache
 
-    def _async_client(self) -> RoutingStatsRedis:
+    def async_client(self) -> RoutingStatsRedis:
         """RedisCache deliberately supports both Redis and RedisCluster clients."""
         return cast(  # cast-ok: both Redis clients implement the command protocol
             RoutingStatsRedis, self.redis_cache.init_async_client()
         )
+
+    _async_client = async_client
 
     def _key(self, *parts: object) -> str:
         return self.redis_cache.check_and_fix_namespace(":".join([_PREFIX, *map(str, parts)]))
@@ -273,7 +276,7 @@ class RoutingStatsStore:
             await pipe.execute()
 
     @staticmethod
-    async def _retry(operation: Callable[[], Awaitable[object]]) -> object:
+    async def retry(operation: Callable[[], Awaitable[object]]) -> object:
         """Retry short Redis blips inside the detached telemetry task."""
         for attempt in range(3):
             try:
@@ -283,6 +286,8 @@ class RoutingStatsStore:
                     raise
                 await asyncio.sleep(0.05 * (attempt + 1))
         raise AssertionError("unreachable")
+
+    _retry = retry
 
     @staticmethod
     def _duration_ms(start_time: Timestamp, end_time: Timestamp) -> int:
@@ -419,6 +424,8 @@ class RoutingStatsLogger(CustomLogger):
         self._store = RoutingStatsStore(redis_cache=redis_cache)
 
     def log_pre_api_call(self, model: str, messages: Sequence[object], kwargs: Mapping[str, object]) -> None:
+        if observation.get() is not None:
+            return
         metadata: Final = self._metadata(kwargs)
         if metadata is None:
             return
@@ -518,7 +525,7 @@ class RoutingStatsLogger(CustomLogger):
             verbose_proxy_logger.debug("Routing stats write failed: %s", exc)
 
     @classmethod
-    def _schedule(cls, coroutine: Coroutine[object, object, None]) -> None:
+    def schedule(cls, coroutine: Coroutine[object, object, None]) -> None:
         try:
             asyncio.get_running_loop().create_task(cls._run_background(coroutine))
         except RuntimeError:
@@ -526,6 +533,26 @@ class RoutingStatsLogger(CustomLogger):
         except Exception as exc:  # noqa: BLE001  # telemetry failures must not interrupt provider traffic
             verbose_proxy_logger.debug("Routing stats scheduling failed: %s", exc)
             coroutine.close()
+
+    _schedule = schedule
+
+
+def record_handoff(
+    store: RoutingStatsStore, target: Deployment, identifier: str, start: float,
+    end: float | None = None, succeeded: bool = False,
+) -> None:
+    if not target.channel:
+        return
+    metadata: Final = {
+        "model_id": target.identifier,
+        "model_group": target.model,
+        "channel": target.channel,
+        "api_base": _sanitize_api_base(target.api_base),
+    }
+    RoutingStatsLogger.schedule(
+        store.record_start(metadata, identifier) if end is None
+        else store.record_terminal(metadata, identifier, succeeded, start, end)
+    )
 
 
 _routing_stats_logger: RoutingStatsLogger | None = None  # rebind-ok: initialized once when proxy startup supplies Redis

@@ -267,6 +267,9 @@ def pre_call(
     api_key: str | None,
     additional_args: dict[str, object],
 ) -> None:
+    from litellm.litellm_core_utils.forwarding import native_pending
+
+    native_pending(additional_args.get("api_base"))
     logger.pre_call(input=input, api_key=api_key, additional_args=additional_args)
 
 
@@ -317,6 +320,9 @@ def record_response(
     sent: tuple[str, Mapping[str, str], bytes] | None,
 ) -> None:
     """Stores the provider response the way Python's Messages handler does, for logging to replay."""
+    from litellm.litellm_core_utils.forwarding import native_received
+
+    native_received(status)
     request: Final = None if sent is None else _sent_request(sent)
     response: Final = (
         httpx.Response(status_code=status, stream=_UnreadBody(), request=request)
@@ -347,8 +353,10 @@ async def retried_request(
     body: Mapping[str, object],
     reasons: Sequence[Mapping[str, object]],
 ) -> None:
+    from litellm.litellm_core_utils.forwarding import native_retry
     from litellm.llms.anthropic.common_utils import warn_claude_strict_tools_dropped
 
+    native_retry()
     if logger.baseline_cache_context is not None:
         await logger.invalidate_baseline_cache_estimate("retried_request")
     for reason in _RETRY_REASONS.validate_python(reasons):

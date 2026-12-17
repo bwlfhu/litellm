@@ -455,7 +455,10 @@ class BaseOpenAILLM:
             shared_session=shared_session,
         )
 
+        from litellm.litellm_core_utils.forwarding import forwarding_hooks
+
         return httpx.AsyncClient(
+            event_hooks=forwarding_hooks(),
             verify=ssl_config,
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),

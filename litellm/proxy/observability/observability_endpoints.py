@@ -1,5 +1,6 @@
 """Read-only control-plane observability endpoints."""
 
+import asyncio
 import math
 import time
 from collections.abc import Mapping
@@ -7,14 +8,43 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
+from pydantic import AwareDatetime, BaseModel, TypeAdapter, ValidationError
 
 from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.observability.forwarding_quality import WINDOW, Report
+from litellm.proxy.observability.forwarding_store import Collector
 from litellm.proxy.observability.routing_stats import RoutingStatsStore
 
 router: Final = APIRouter()
+
+
+@router.get("/observability/forwarding-quality", tags=["observability"])
+async def get_forwarding_quality(
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    start: Annotated[AwareDatetime, Query(description="Inclusive ISO 8601 start with timezone, aligned to ten minutes")],
+    end: Annotated[AwareDatetime, Query(description="Exclusive ISO 8601 end with timezone, at most one day after start")],
+) -> Report:
+    """Read forwarding outcomes and upstream attempts for fixed ten-minute windows."""
+    if not user_api_key_has_admin_view(user_api_key_dict):
+        raise HTTPException(status_code=403, detail="Admin view permission required")
+    first, stop = start.timestamp(), end.timestamp()
+    if first % WINDOW or stop % WINDOW or not 0 < stop - first <= 86400:
+        raise HTTPException(status_code=422, detail="Expected aligned ten-minute windows spanning at most one day")
+    application: Final[object] = request.scope.get("app")
+    collector: Final[object] = getattr(application.state, "forwarding", None) if isinstance(application, FastAPI) else None
+    if not isinstance(collector, Collector):
+        raise HTTPException(status_code=503, detail="Forwarding quality collection is unavailable")
+    now: Final = time.time()
+    try:
+        windows: Final = await asyncio.gather(
+            *(collector.store.read(timestamp, now) for timestamp in range(int(first), int(stop), WINDOW))
+        )
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Forwarding quality read failed") from error
+    return Report(windows=tuple(windows))
 
 
 class RoutingStatsItem(BaseModel, frozen=True):

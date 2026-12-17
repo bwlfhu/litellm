@@ -643,6 +643,7 @@ jobs:
               tests/unit/proxy/enterprise_billing
               tests/unit/proxy/types_utils
               tests/unit/proxy/logging_endpoints
+              tests/unit/proxy/observability
               tests/unit/gateway
               tests/unit/proxy/management
               tests/unit/proxy/management_endpoints/test_roi_calculator_endpoints.py

@@ -198,6 +198,8 @@ from litellm.proxy.common_utils.token_count_settings import (
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
+from litellm.proxy.observability.forwarding_middleware import ForwardingMiddleware
+from litellm.proxy.observability.forwarding_store import Collector
 from litellm.proxy.observability.observability_endpoints import router as observability_router
 from litellm.proxy.observability.routing_stats import initialize_routing_stats
 from litellm.repositories import database as database_runtime
@@ -1925,6 +1927,12 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         user_api_key_cache=user_api_key_cache,
     )
 
+    workers: Final = os.getenv("LITELLM_FORWARDING_WORKERS", "")
+    app.state.forwarding = None
+    if redis_usage_cache is not None and workers.isdecimal() and len(workers) <= 6 and int(workers) > 0:
+        collector: Final = Collector(redis_usage_cache, int(workers))
+        await resources.enter_async_context(collector.run())
+        app.state.forwarding = collector
     ProxyStartupEvent.attach_router_to_prompt_injection_detectors(llm_router=llm_router)
 
     verbose_proxy_logger.debug("prisma_client: %s", prisma_client)
@@ -23198,6 +23206,7 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+app.add_middleware(ForwardingMiddleware, collector=lambda: getattr(app.state, "forwarding", None))
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware
 # or the router inspects the path. Only added when SERVER_ROOT_PATHS is

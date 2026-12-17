@@ -321,6 +321,10 @@ def get_admission_control_settings(settings: Mapping[str, object]) -> AdmissionC
 
 
 def _overloaded_response(state: AdmissionControlState, scope: Scope) -> JSONResponse:
+    from litellm.proxy.observability.forwarding_middleware import mark
+    from litellm.proxy.observability.forwarding_quality import CAPACITY
+
+    mark(CAPACITY)
     stats: Final = state.get_stats()
     message: Final = f"Worker at capacity: {stats.admitted} in-flight, {stats.queued} queued requests. Retry later."
     return JSONResponse(
