@@ -1,5 +1,13 @@
 # Current Production Baseline
 
+2026-12-17 北京时间 22:28:12，生产 `litellm` 完成 Helm revision `68` 滚动发布。运行时代码为 `9bee3c56527`，镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.9bee3c56527@sha256:2c75bb3e8e1ab59f7042e2fa7e2a11dae510e3b3db15d288450bef1a3fd51df5`。基于 revision `67` 的镜像更新两个统计文件，四副本均 Ready，启动后零重启，逐副本文件哈希匹配。配置与发布前一致，无数据库迁移。
+
+`complete` 只判断外部请求终态，`attempts_complete` 独立判断通道尝试。四个生产副本对 20:40 和 20:50 开始的两个十分钟窗口均返回 `complete=true`、`attempts_complete=false`，未知尝试分别为 32 和 29。21:00 开始的窗口仍有一次未知终态，`complete=false`。重复拉取结果一致。详见[统计契约](docs/diagnostics/forwarding-quality.zh-CN.md)。
+
+如需回退，保留现有配置和 `LITELLM_FORWARDING_WORKERS=4`，使用相同 chart 将镜像恢复到 revision `67` 的摘要。
+
+## 转发质量 v1 首次发布
+
 2026-12-17 北京时间 20:32:11，生产 `litellm` 完成转发质量 v1 滚动发布。运行时代码为 `6660552da956ad211895d83f553705deb3aa4afc`，位于 `litellm_forwarding_quality`。镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.6660552da95@sha256:ea09f68ed06080ccf9863a2ec1869240463c1f247c67bb4d607af27a868d1432`，基于上一版生产镜像覆盖 16 个 Python 文件。
 
 Helm revision `67` 沿用 `litellm-helm 1.91.1`。新增 `LITELLM_FORWARDING_WORKERS=4`，四个副本各一个工作进程。生产 ConfigMap 内容与发布前一致，本次无数据库迁移。四个新 Pod 均 Ready 且验收时零重启，16 个运行文件的 SHA-256 逐 Pod 匹配。
