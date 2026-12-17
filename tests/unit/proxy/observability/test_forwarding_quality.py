@@ -108,8 +108,9 @@ def test_unknowns_and_missing_replica_coverage_do_not_look_like_no_traffic() -> 
     assert revised.requests.error_rate_pct is None
 
 
-def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures() -> None:
-    target: Final = Deployment(_MODEL, "EDGE", "qa-private-deployment", "https://user:secret@invalid.test")
+@pytest.mark.parametrize("channel", ("EDGE", "edge-primary"))
+def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures(channel: str) -> None:
+    target: Final = Deployment(_MODEL, channel, "qa-private-deployment", "https://user:secret@invalid.test")
     outcome: Final = dimensions(_MODEL, target)
     success: Final = Metric(unit="attempt", dimensions=outcome, result=SUCCESS)
     failure: Final = Metric(unit="attempt", dimensions=outcome, result=upstream(502, None))
@@ -120,7 +121,7 @@ def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures(
         failure.model_dump_json(): 1,
     }
     window: Final = summarize(_START, _NOW, fields, 2)
-    names: Final = display_names(frozenset({_MODEL}), frozenset({"EDGE"}))
+    names: Final = display_names(frozenset({_MODEL}), frozenset({channel}))
     report: Final = Report(as_of=window.as_of, windows=(quality_window(window, names),))
     assert outcome.deployment is not None
     assert report.model_dump(mode="json") == {
@@ -141,7 +142,7 @@ def test_v1_window_keeps_fallback_attempts_separate_from_final_routing_failures(
                 ],
                 "attempts": [
                     {
-                        "channel": "EDGE",
+                        "channel": channel,
                         "model": _MODEL,
                         "deployment": outcome.deployment.name,
                         "success": 54,

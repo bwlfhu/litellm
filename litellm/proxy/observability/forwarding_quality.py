@@ -304,7 +304,11 @@ def display_names(models: frozenset[str], channels: frozenset[str]) -> Mapping[L
         **{
             channel_key: name
             for name in channels
-            if (re.fullmatch(r"[A-Z][A-Z0-9_]{0,15}", name) and (channel_key := label("channel", name)))
+            if (
+                re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,23}", name)
+                and not name.lower().startswith(("sk-", "key-", "token-", "bearer-"))
+                and (channel_key := label("channel", name))
+            )
         },
     }
 
