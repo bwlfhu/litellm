@@ -1,10 +1,10 @@
-import asyncio
 import time
 from collections.abc import Callable
-from typing import Final
+from typing import Final, Protocol
 
 import openai
 from pydantic import TypeAdapter
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
@@ -14,7 +14,7 @@ from litellm.proxy.observability.forwarding_quality import (
     CANCELLED,
     INTERRUPTED,
     SUCCESS,
-    UNKNOWN,
+    UNATTRIBUTED,
     Metric,
     Result,
     caller,
@@ -22,8 +22,8 @@ from litellm.proxy.observability.forwarding_quality import (
     rejection,
     upstream,
 )
-from litellm.proxy.observability.forwarding_store import Collector, Event
-from litellm.proxy.observability.routing_stats import record_handoff
+from litellm.proxy.observability.forwarding_store import Event
+from litellm.proxy.observability.routing_stats import RoutingStatsStore, record_handoff
 
 _PATHS: Final = frozenset(
     ("/chat/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses", "/responses", "/openai/v1/responses")
@@ -32,20 +32,28 @@ _HEADERS: Final = TypeAdapter(tuple[tuple[bytes, bytes], ...])
 _PATH: Final = TypeAdapter(str)
 
 
+class EventSink(Protocol):
+    @property
+    def legacy(self) -> RoutingStatsStore | None: ...
+
+    def publish(self, event: Event) -> None: ...
+
+
 class Trace:
-    def __init__(self, collector: Collector, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, collector: EventSink, clock: Callable[[], float] = time.time) -> None:
         self.collector: Final = collector
         self.clock: Final = clock
         self.identifier: Final = uuid.uuid4().hex
         self.model: str | None = None
         self.routed = False
+        self.streaming = False
         self.target: Deployment | None = None
         self.attempt: str | None = None
         self.native: Deployment | None = None
         self.started = 0.0
         self.status: int | None = None
         self.stream: StreamEnd | None = None
-        self.result: Result | None = None
+        self.failure: Result | None = None
         self.disconnected = False
         self.finished = False
         self.http_status = 0
@@ -61,8 +69,9 @@ class Trace:
         self.target = deployment
         self.status = None
         self.stream = None
-        self.result = None
-        record_handoff(self.collector.legacy, deployment, self.attempt, self.started)
+        self.failure = None
+        if self.collector.legacy is not None:
+            record_handoff(self.collector.legacy, deployment, self.attempt, self.started)
 
     def received(self, status: int, stream: StreamEnd | None) -> None:
         self.status = status
@@ -79,7 +88,7 @@ class Trace:
     def native_retry(self) -> None:
         target: Final = self.native
         if not self.finished and target is not None and self.attempt is None:
-            metric: Final = Metric(unit="attempt", dimensions=dimensions(target.model, target), result=UNKNOWN)
+            metric: Final = Metric(unit="attempt", dimensions=dimensions(target.model, target), result=UNATTRIBUTED)
             self.collector.publish(Event(uuid.uuid4().hex, self.clock(), metric))
 
     def _upstream(self, error: Exception | None = None) -> Result:
@@ -94,7 +103,8 @@ class Trace:
         target: Final = self.target
         metric: Final = Metric(unit="attempt", dimensions=dimensions(target.model, target), result=result)
         self.collector.publish(Event(self.attempt, end, metric))
-        record_handoff(self.collector.legacy, target, self.attempt, self.started, end, result.kind == "success")
+        if self.collector.legacy is not None:
+            record_handoff(self.collector.legacy, target, self.attempt, self.started, end, result.kind == "success")
         self.attempt = None
 
     def failed(self, error: Exception) -> None:
@@ -111,48 +121,50 @@ class Trace:
             if isinstance(error, openai.APIStatusError):
                 self.received(error.status_code, None)
         if refused.stage == "router":
-            self.result = refused
+            self.failure = refused
         elif self.attempt is not None:
-            self.result = self._upstream(error)
-            self._close_attempt(self.result)
-        elif self.result is None:
-            self.result = refused
+            self.failure = self._upstream(error)
+            self._close_attempt(self.failure)
+        elif self.failure is None:
+            self.failure = refused
 
-    def _final(self) -> Result:
-        if self.disconnected or self.http_status == 499:
+    def _final(self, delivered: bool) -> Result:
+        if self.disconnected:
             return CANCELLED
-        if self.result is not None:
-            return self.result
-        if self.attempt is not None and self.output and self.output.interrupted:
+        if delivered and 200 <= self.http_status < 300:
+            if self.output is not None and self.output.interrupted:
+                return INTERRUPTED
+            if self.streaming and self.output is None:
+                return INTERRUPTED
+            return SUCCESS
+        if self.failure is not None:
+            return self.failure
+        if self.output is not None:
             return INTERRUPTED
-        if self.attempt is not None:
-            result: Final = self._upstream()
-            if result != SUCCESS or 200 <= self.http_status < 300:
-                return result
-            return UNKNOWN
-        if not self.routed and self.http_status in (400, 401, 403, 413, 422, 429):
-            return caller(self.http_status)
-        return UNKNOWN
+        if self.attempt and self.status is not None and self.status >= 400:
+            return self._upstream()
+        return UNATTRIBUTED
 
-    def finish(self) -> None:
+    def finish(self, *, delivered: bool) -> None:
         if self.finished:
             return
         self.finished = True
         try:
-            result: Final = self._final()
-            self._close_attempt(result if result.stage in ("client", "stream") else self._upstream())
+            result: Final = self._final(delivered)
             target: Final = None if result.stage in ("auth", "router", "cache") else self.target
             model: Final = self.model or (target.model if target else None)
             metric: Final = Metric(unit="request", dimensions=dimensions(model, target), result=result)
             self.collector.publish(Event(self.identifier, self.clock(), metric))
+            self._close_attempt(result if result.stage in ("client", "stream") else self._upstream())
         except Exception:  # noqa: BLE001  # telemetry must not fail an inference response
             verbose_proxy_logger.warning("Forwarding quality finalization failed")
 
 
-def routing(model: object, groups: frozenset[str]) -> None:
+def routing(model: object, groups: frozenset[str], streaming: bool) -> None:
     trace: Final = observation.get()
     if isinstance(trace, Trace):
         trace.routed = True
+        trace.streaming = streaming
         if isinstance(model, str) and model in groups:
             trace.model = model
 
@@ -160,17 +172,17 @@ def routing(model: object, groups: frozenset[str]) -> None:
 def denied(status: str, category: str) -> None:
     trace: Final = observation.get()
     if isinstance(trace, Trace):
-        trace.result = caller(int(status), category) if status.isascii() and status.isdecimal() else UNKNOWN
+        trace.failure = caller(int(status), category) if status.isascii() and status.isdecimal() else UNATTRIBUTED
 
 
 def mark(result: Result) -> None:
     trace: Final = observation.get()
     if isinstance(trace, Trace):
-        trace.result = result
+        trace.failure = result
 
 
 class ForwardingMiddleware:
-    def __init__(self, app: ASGIApp, collector: Callable[[], Collector | None]) -> None:
+    def __init__(self, app: ASGIApp, collector: Callable[[], EventSink | None]) -> None:
         self.app: Final = app
         self.collector: Final = collector
 
@@ -191,12 +203,14 @@ class ForwardingMiddleware:
         async def watch_send(message: Message) -> None:
             if message["type"] == "http.response.start":
                 trace.http_status = message["status"]
-                headers: Final = _HEADERS.validate_python(message["headers"])
-                if any(key == b"content-type" and b"text/event-stream" in value for key, value in headers):
-                    trace.output = StreamEnd()
+                headers: Final = _HEADERS.validate_python(message.get("headers", ()))
+                if any(
+                    key.lower() == b"content-type" and b"text/event-stream" in value.lower() for key, value in headers
+                ):
+                    trace.output = StreamEnd(_PATH.validate_python(scope["path"]).rstrip("/"))
             try:
                 await send(message)
-            except OSError:
+            except (BrokenPipeError, ConnectionResetError, ClientDisconnect):
                 trace.disconnected = True
                 raise
             if message["type"] == "http.response.body":
@@ -205,11 +219,11 @@ class ForwardingMiddleware:
                     if isinstance(body, bytes):
                         trace.output.feed(body)
                 if not message.get("more_body", False):
-                    trace.finish()
+                    trace.finish(delivered=True)
 
         try:
             await self.app(scope, watch_receive, watch_send)
-        except asyncio.CancelledError:
+        except ClientDisconnect:
             trace.disconnected = True
             raise
         except Exception as error:
@@ -217,7 +231,7 @@ class ForwardingMiddleware:
             raise
         finally:
             observation.reset(token)
-            trace.finish()
+            trace.finish(delivered=False)
 
 
 def _tracked(scope: Scope) -> bool:

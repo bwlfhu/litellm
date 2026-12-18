@@ -206,6 +206,22 @@ def probe(writer: str, reader: str) -> None:
         assert history["windows"][-1]["end_time"] == seven["end_time"]
         windows: Final = stats.raise_for_status().json()["windows"]
         assert client.get(path, params=params).raise_for_status().json()["windows"] == windows
+        requests: Final = client.get(f"{path}/requests", params=params).raise_for_status().json()
+        attempts_report: Final = client.get(f"{path}/attempts", params=params).raise_for_status().json()
+        assert requests["version"] == attempts_report["version"] == "v2"
+        for route in ("requests", "attempts"):
+            assert client.get(f"{path}/{route}", params=params, headers=invalid).status_code in (401, 403)
+        for result, diagnostic in zip(requests["windows"], attempts_report["windows"], strict=True):
+            assert "unknown_requests" not in result and "attempts" not in result
+            assert "unknown_attempts" not in diagnostic and "successful_requests" not in diagnostic
+            assert result["total_requests"] == (
+                result["successful_requests"] + result["failed_requests"] + result["excluded_requests"]
+            )
+            assert diagnostic["total_attempts"] == sum(
+                item["success"] + item["failure"] + item["excluded"] for item in diagnostic["attempts"]
+            )
+        assert sum(result["total_requests"] for result in requests["windows"]) == 11
+        assert sum(item["total_attempts"] for item in attempts_report["windows"]) == 11
         for window in windows:
             if window["successful_requests"]:
                 sys.stdout.write(json.dumps(window, indent=2) + "\n")
@@ -225,7 +241,7 @@ def probe(writer: str, reader: str) -> None:
 async def store_probe() -> None:
     from litellm._uuid import uuid
     from litellm.caching.redis_cache import RedisCache
-    from litellm.proxy.observability.forwarding_quality import GRACE, SUCCESS, UNKNOWN, WINDOW, Metric, dimensions
+    from litellm.proxy.observability.forwarding_quality import GRACE, SUCCESS, UNATTRIBUTED, WINDOW, Metric, dimensions
     from litellm.proxy.observability.forwarding_store import Collector, Event, Store, bucket
 
     cache: Final = RedisCache(host="127.0.0.1", port=16487)
@@ -239,7 +255,9 @@ async def store_probe() -> None:
         uuid.uuid4().hex, start + WINDOW - 1, Metric(unit="request", dimensions=dimensions(None, None), result=SUCCESS)
     )
     late: Final = Event(
-        uuid.uuid4().hex, start + WINDOW - 1, Metric(unit="request", dimensions=dimensions(None, None), result=UNKNOWN)
+        uuid.uuid4().hex,
+        start + WINDOW - 1,
+        Metric(unit="request", dimensions=dimensions(None, None), result=UNATTRIBUTED),
     )
     assert now > start + WINDOW + GRACE
     assert (await reader.read(start, now)).coverage == "missing"
@@ -248,9 +266,9 @@ async def store_probe() -> None:
     assert (first.requests.total, first.requests.success, first.coverage) == (1, 1, "partial")
     await writer.record(late)
     revised: Final = await reader.read(start, now)
-    assert (revised.requests.total, revised.requests.success, revised.requests.unknown) == (2, 1, 1)
+    assert (revised.requests.total, revised.requests.success, revised.requests.failure) == (2, 1, 1)
     assert (await reader.read(start + WINDOW, now)).requests.total == 0
-    sys.stdout.write("Redis duplicate=1 late_total=2 unknown=1 missing_vs_partial=distinct\n")
+    sys.stdout.write("Redis duplicate=1 late_total=2 failure=1 missing_vs_partial=distinct\n")
 
 
 if __name__ == "__main__":

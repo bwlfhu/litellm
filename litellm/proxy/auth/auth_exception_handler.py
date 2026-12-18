@@ -310,9 +310,15 @@ class UserAPIKeyAuthExceptionHandler:
                     requester_ip,
                     extra=log_extra,
                 )
+            from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
             from litellm.proxy.observability.forwarding_middleware import denied
 
-            denied(final_exception.code, final_exception.type)
+            if is_invalid_virtual_key:
+                denied("401", "auth_error")
+            elif isinstance(e, (HTTPException, ProxyException, litellm.BudgetExceededError)) and not isinstance(
+                e, ProxyRateLimitError
+            ):
+                denied(final_exception.code, final_exception.type)
             raise final_exception
 
     _handle_authentication_error = handle_authentication_error

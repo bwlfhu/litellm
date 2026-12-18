@@ -7,16 +7,31 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, Field, NonNegativeInt
-from starlette.exceptions import HTTPException
 
 from litellm import exceptions
 from litellm.litellm_core_utils.forwarding import Deployment
+from litellm.proxy.common_utils.proxy_rate_limit_error import PER_MODEL_RATE_LIMIT_DESCRIPTOR_KEYS, ProxyRateLimitError
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 
 WINDOW: Final = 600
 GRACE: Final = 120
 RETENTION: Final = 7 * 86400
 HEARTBEAT: Final = 30
+_CALLER_LIMITS: Final = PER_MODEL_RATE_LIMIT_DESCRIPTOR_KEYS | frozenset(
+    (
+        "api_key",
+        "key",
+        "team",
+        "user",
+        "end_user",
+        "organization",
+        "project",
+        "customer_org",
+        "customer_team",
+        "customer_member",
+    )
+)
+Unit: TypeAlias = Literal["request", "attempt"]
 Kind: TypeAlias = Literal["success", "failure", "excluded", "unknown"]
 Stage: TypeAlias = Literal[
     "auth", "input", "gateway", "router", "upstream", "transport", "stream", "client", "cache", "unknown"
@@ -57,10 +72,9 @@ class Result(BaseModel, frozen=True):
 
 
 SUCCESS: Final = Result(kind="success", stage="upstream", reason="completed")
-UNKNOWN: Final = Result(kind="unknown", stage="unknown", reason="unattributed")
+UNATTRIBUTED: Final = Result(kind="failure", stage="gateway", reason="unattributed")
 INTERRUPTED: Final = Result(kind="failure", stage="stream", reason="interrupted")
 CANCELLED: Final = Result(kind="excluded", stage="client", reason="cancelled")
-CACHED: Final = Result(kind="excluded", stage="cache", reason="cache_hit")
 CAPACITY: Final = Result(kind="failure", stage="gateway", reason="capacity")
 INVALID: Final = Result(kind="excluded", stage="input", reason="invalid_input")
 
@@ -68,7 +82,7 @@ INVALID: Final = Result(kind="excluded", stage="input", reason="invalid_input")
 def upstream(status: int | None, error: Exception | None) -> Result:
     if isinstance(error, exceptions.ContextWindowExceededError):
         return Result(kind="excluded", stage="input", reason="context_length", status=status)
-    if isinstance(error, (exceptions.ContentPolicyViolationError, exceptions.RejectedRequestError)):
+    if isinstance(error, exceptions.ContentPolicyViolationError):
         return Result(kind="excluded", stage="input", reason="content_policy", status=status)
     if isinstance(error, (exceptions.CallerCredentialRateLimitError, exceptions.CallerCredentialAuthenticationError)):
         return caller(429 if isinstance(error, exceptions.CallerCredentialRateLimitError) else 401)
@@ -88,7 +102,7 @@ def upstream(status: int | None, error: Exception | None) -> Result:
         return Result(kind="failure", stage="gateway", reason="conversion", status=status)
     if 200 <= status < 300 and error is None:
         return SUCCESS
-    return Result(kind="unknown", stage="upstream", reason="unattributed", status=status)
+    return Result(kind="failure", stage="upstream", reason="unattributed", status=status)
 
 
 def caller(status: int, category: str = "") -> Result:
@@ -102,7 +116,7 @@ def caller(status: int, category: str = "") -> Result:
         return INVALID
     if status >= 500:
         return Result(kind="failure", stage="gateway", reason="gateway_error")
-    return UNKNOWN
+    return UNATTRIBUTED
 
 
 def rejection(error: Exception, routed: bool) -> Result:
@@ -112,28 +126,27 @@ def rejection(error: Exception, routed: bool) -> Result:
         )
     if isinstance(error, RouterRateLimitErrorBasic):
         return Result(kind="failure", stage="router", reason="no_deployment")
-    if isinstance(error, exceptions.BudgetExceededError):
+    if isinstance(error, exceptions.BudgetExceededError) and not routed:
         return caller(422, "budget_exceeded")
     if isinstance(
         error,
         (
             exceptions.ContextWindowExceededError,
             exceptions.ContentPolicyViolationError,
-            exceptions.RejectedRequestError,
             exceptions.Timeout,
             TimeoutError,
         ),
     ):
         return upstream(None, error)
-    if isinstance(error, (exceptions.BadRequestError, exceptions.InvalidRequestError)):
+    if not routed and isinstance(error, (exceptions.BadRequestError, exceptions.InvalidRequestError)):
         return INVALID
-    if isinstance(error, HTTPException) and not routed:
-        return caller(error.status_code)
-    if isinstance(error, exceptions.RateLimitError) and not routed:
+    if isinstance(error, ProxyRateLimitError):
+        return caller(429) if error.descriptor_key in _CALLER_LIMITS else CAPACITY
+    if isinstance(error, exceptions.CallerCredentialRateLimitError):
         return caller(429)
     if isinstance(error, (exceptions.ServiceUnavailableError, exceptions.InternalServerError)):
         return Result(kind="failure", stage="gateway", reason="gateway_error")
-    return UNKNOWN
+    return UNATTRIBUTED
 
 
 class Label(BaseModel, frozen=True):
@@ -163,7 +176,7 @@ def dimensions(model: str | None, target: Deployment | None) -> Dimensions:
 
 
 class Metric(BaseModel, frozen=True):
-    unit: Literal["request", "attempt"]
+    unit: Unit
     dimensions: Dimensions
     result: Result
 
@@ -178,7 +191,6 @@ class Counts(BaseModel, frozen=True):
     success: int
     failure: int
     excluded: int
-    unknown: int
     valid: int
     error_rate_pct: float | None
     breakdown: tuple[Breakdown, ...]
@@ -189,7 +201,7 @@ class Group(BaseModel, frozen=True):
     counts: Counts
 
 
-Coverage: TypeAlias = Literal["open", "settling", "missing", "partial", "unknown", "complete"]
+Coverage: TypeAlias = Literal["open", "settling", "missing", "partial", "complete"]
 
 
 class Window(BaseModel, frozen=True):
@@ -221,15 +233,51 @@ class Failure(BaseModel, frozen=True):
     count: NonNegativeInt
 
 
-class Attempts(BaseModel, frozen=True):
+class AttemptGroup(BaseModel, frozen=True):
     channel: str
     model: str
     deployment: str
     success: NonNegativeInt
     failure: NonNegativeInt
     excluded: NonNegativeInt
-    unknown: NonNegativeInt
     by_reason: Mapping[str, NonNegativeInt]
+
+
+class RequestWindow(BaseModel, frozen=True):
+    start_time: datetime
+    end_time: datetime
+    complete: bool
+    total_requests: NonNegativeInt
+    successful_requests: NonNegativeInt
+    failed_requests: NonNegativeInt
+    excluded_requests: NonNegativeInt
+    error_rate_pct: float | None
+    excluded_by_reason: Mapping[str, NonNegativeInt]
+    failures: tuple[Failure, ...]
+
+
+class AttemptWindow(BaseModel, frozen=True):
+    start_time: datetime
+    end_time: datetime
+    complete: bool
+    total_attempts: NonNegativeInt
+    attempts: tuple[AttemptGroup, ...]
+
+
+class RequestReport(BaseModel, frozen=True):
+    version: Literal["v2"] = "v2"
+    as_of: datetime
+    windows: tuple[RequestWindow, ...]
+
+
+class AttemptReport(BaseModel, frozen=True):
+    version: Literal["v2"] = "v2"
+    as_of: datetime
+    windows: tuple[AttemptWindow, ...]
+
+
+class Attempts(AttemptGroup, frozen=True):
+    unknown: Literal[0] = 0
 
 
 class QualityWindow(BaseModel, frozen=True):
@@ -240,8 +288,8 @@ class QualityWindow(BaseModel, frozen=True):
     successful_requests: NonNegativeInt
     failed_requests: NonNegativeInt
     excluded_requests: NonNegativeInt
-    unknown_requests: NonNegativeInt
-    unknown_attempts: NonNegativeInt
+    unknown_requests: Literal[0] = 0
+    unknown_attempts: Literal[0] = 0
     excluded_by_reason: Mapping[str, NonNegativeInt]
     failures: tuple[Failure, ...]
     attempts: tuple[Attempts, ...]
@@ -320,7 +368,7 @@ def display_names(models: frozenset[str], channels: frozenset[str]) -> Mapping[L
     }
 
 
-def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
+def request_window(window: Window, names: Mapping[Label, str]) -> RequestWindow:
     def display(value: Label | None) -> str:
         return names.get(value, value.name) if value else ""
 
@@ -333,30 +381,40 @@ def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
         )
 
     ordered: Final = sorted(chain.from_iterable(map(failures, window.request_groups)))
-    return QualityWindow(
+    return RequestWindow(
         start_time=window.start,
         end_time=window.end,
         complete=window.complete,
-        attempts_complete=window.attempts_complete,
+        total_requests=window.requests.total,
         successful_requests=window.requests.success,
         failed_requests=window.requests.failure,
         excluded_requests=window.requests.excluded,
-        unknown_requests=window.requests.unknown,
-        unknown_attempts=window.attempts.unknown,
+        error_rate_pct=window.requests.error_rate_pct,
         excluded_by_reason=_reasons(window.requests, "excluded"),
         failures=tuple(
             Failure(stage=stage, channel=channel, model=model, reason=reason, count=sum(row[1] for row in rows))
             for (stage, channel, model, reason), rows in groupby(ordered, key=lambda row: row[0])
         ),
+    )
+
+
+def attempt_window(window: Window, names: Mapping[Label, str]) -> AttemptWindow:
+    def display(value: Label | None) -> str:
+        return names.get(value, value.name) if value else ""
+
+    return AttemptWindow(
+        start_time=window.start,
+        end_time=window.end,
+        complete=window.attempts_complete,
+        total_attempts=window.attempts.total,
         attempts=tuple(
-            Attempts(
+            AttemptGroup(
                 channel=display(group.dimensions.channel),
                 model=display(group.dimensions.model),
                 deployment=display(group.dimensions.deployment),
                 success=group.counts.success,
                 failure=group.counts.failure,
                 excluded=group.counts.excluded,
-                unknown=group.counts.unknown,
                 by_reason=_reasons(group.counts, "failure"),
             )
             for group in window.attempt_groups
@@ -364,23 +422,49 @@ def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
     )
 
 
+def quality_window(window: Window, names: Mapping[Label, str]) -> QualityWindow:
+    requests: Final = request_window(window, names)
+    attempts: Final = attempt_window(window, names)
+    return QualityWindow(
+        start_time=requests.start_time,
+        end_time=requests.end_time,
+        complete=requests.complete,
+        attempts_complete=attempts.complete,
+        successful_requests=requests.successful_requests,
+        failed_requests=requests.failed_requests,
+        excluded_requests=requests.excluded_requests,
+        excluded_by_reason=requests.excluded_by_reason,
+        failures=requests.failures,
+        attempts=tuple(Attempts.model_validate(row, from_attributes=True) for row in attempts.attempts),
+    )
+
+
+def _settled(result: Result) -> Result:
+    if result.kind == "unknown":
+        return result.model_copy(update={"kind": "failure"})
+    if result.reason == "cache_hit":
+        return SUCCESS
+    return result
+
+
 def _counts(rows: Mapping[Metric, int]) -> Counts:
+    outcomes: Final = tuple((_settled(metric.result), value) for metric, value in rows.items())
+
     def count(kind: Kind) -> int:
-        return sum(number for metric, number in rows.items() if metric.result.kind == kind)
+        return sum(number for result, number in outcomes if result.kind == kind)
 
     success, failure = count("success"), count("failure")
     valid: Final = success + failure
-    results: Final = frozenset(metric.result for metric in rows)
+    results: Final = frozenset(result for result, _ in outcomes)
     return Counts(
         total=sum(rows.values()),
         success=success,
         failure=failure,
         excluded=count("excluded"),
-        unknown=count("unknown"),
         valid=valid,
         error_rate_pct=round(100 * failure / valid, 2) if valid else None,
         breakdown=tuple(
-            Breakdown(result=result, count=sum(number for metric, number in rows.items() if metric.result == result))
+            Breakdown(result=result, count=sum(number for outcome, number in outcomes if outcome == result))
             for result in sorted(results, key=Result.model_dump_json)
             if result.kind != "success"
         ),
@@ -404,22 +488,29 @@ def summarize(start: int, now: float, fields: Mapping[str, int], workers: int) -
     requests: Final = {key: value for key, value in rows.items() if key.unit == "request"}
     attempts: Final = {key: value for key, value in rows.items() if key.unit == "attempt"}
     intervals: Final = WINDOW // HEARTBEAT
-    covered: Final = sum(sum(key.startswith(f"hb:{slot}:") for key in fields) >= workers for slot in range(intervals))
     end: Final = start + WINDOW
     totals, attempts_total = _counts(requests), _counts(attempts)
 
-    def coverage(unit: Literal["request", "attempt"], counts: Counts) -> Coverage:
+    def covered(unit: Unit) -> int:
+        def enough_workers(slot: int) -> bool:
+            prefixes: Final = (f"hb:{slot}:", f"hb:{unit}:{slot}:")
+            return sum(key.startswith(prefixes) for key in fields) >= workers
+
+        return sum(map(enough_workers, range(intervals)))
+
+    def coverage(unit: Unit, slots: int) -> Coverage:
         if now < end:
             return "open"
         if not fields:
             return "missing"
         if now < end + GRACE:
             return "settling"
-        if covered < intervals or "gap" in fields or f"gap:{unit}" in fields:
+        if slots < intervals or "gap" in fields or f"gap:{unit}" in fields:
             return "partial"
-        return "unknown" if counts.unknown else "complete"
+        return "complete"
 
-    request_coverage: Final = coverage("request", totals)
+    request_slots: Final = covered("request")
+    request_coverage: Final = coverage("request", request_slots)
     return Window(
         start=_utc(start),
         end=_utc(end),
@@ -427,8 +518,8 @@ def summarize(start: int, now: float, fields: Mapping[str, int], workers: int) -
         complete_after=_utc(end + GRACE),
         coverage=request_coverage,
         complete=request_coverage == "complete",
-        attempts_complete=coverage("attempt", attempts_total) == "complete",
-        covered_intervals=covered,
+        attempts_complete=coverage("attempt", covered("attempt")) == "complete",
+        covered_intervals=request_slots,
         expected_intervals=intervals,
         expected_workers=workers,
         requests=totals,

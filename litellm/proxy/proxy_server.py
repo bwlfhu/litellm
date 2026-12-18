@@ -2729,6 +2729,10 @@ def _dict_update_source(value: object) -> _KeysAndGetItem:
 
 @app.exception_handler(RequestValidationError)
 async def otel_request_validation_exception_handler(request: Request, exc: RequestValidationError):
+    from litellm.proxy.observability.forwarding_middleware import mark
+    from litellm.proxy.observability.forwarding_quality import INVALID
+
+    mark(INVALID)
     public_errors: Final = public_validation_errors(exc.errors())
     public_exc: Final = RequestValidationError(public_errors).with_traceback(exc.__traceback__)
     if request.url.path.startswith(MANAGEMENT_V1_PREFIX):

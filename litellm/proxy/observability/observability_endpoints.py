@@ -6,29 +6,41 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from pydantic import AwareDatetime, BaseModel, TypeAdapter, ValidationError
 
 from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.observability.forwarding_quality import WINDOW, Report, display_names, quality_window
+from litellm.proxy.observability.forwarding_quality import (
+    WINDOW,
+    AttemptReport,
+    Label,
+    Report,
+    RequestReport,
+    Window,
+    attempt_window,
+    display_names,
+    quality_window,
+    request_window,
+)
 from litellm.proxy.observability.forwarding_store import Collector
 from litellm.proxy.observability.routing_stats import RoutingStatsStore
 
 router: Final = APIRouter()
 
 
-@router.get("/observability/forwarding-quality", tags=["observability"])
-async def get_forwarding_quality(
+_Snapshot: TypeAlias = tuple[datetime, tuple[Window, ...], Mapping[Label, str]]
+
+
+async def _forwarding_snapshot(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     start_time: Annotated[AwareDatetime, Query(description="Inclusive RFC 3339 start aligned to ten minutes")],
     end_time: Annotated[AwareDatetime, Query(description="Exclusive RFC 3339 end at most one day after start")],
     interval: Literal["10m"] = Query(default="10m"),
-) -> Report:
-    """Read forwarding outcomes and upstream attempts for fixed ten-minute windows."""
+) -> _Snapshot:
     if not user_api_key_has_admin_view(user_api_key_dict):
         raise HTTPException(status_code=403, detail="Admin view permission required")
     first, stop = start_time.timestamp(), end_time.timestamp()
@@ -51,9 +63,30 @@ async def get_forwarding_quality(
         models: Final = frozenset(name for entry in deployments if isinstance(name := entry.get("model_name"), str))
         channels: Final = frozenset(channel for entry in deployments if (channel := _channel(entry)))
         names: Final = display_names(models, channels)
-        return Report(as_of=now, windows=tuple(quality_window(window, names) for window in windows))
+        return now, tuple(windows), names
     except Exception as error:
         raise HTTPException(status_code=503, detail="Forwarding quality read failed") from error
+
+
+@router.get("/observability/forwarding-quality/requests", tags=["observability"])
+async def get_forwarding_requests(snapshot: Annotated[_Snapshot, Depends(_forwarding_snapshot)]) -> RequestReport:
+    """Return one final outcome per external request, independently of deployment attempts."""
+    now, windows, names = snapshot
+    return RequestReport(as_of=now, windows=tuple(request_window(window, names) for window in windows))
+
+
+@router.get("/observability/forwarding-quality/attempts", tags=["observability"])
+async def get_forwarding_attempts(snapshot: Annotated[_Snapshot, Depends(_forwarding_snapshot)]) -> AttemptReport:
+    """Return deployment attempts, including retries and fallbacks."""
+    now, windows, names = snapshot
+    return AttemptReport(as_of=now, windows=tuple(attempt_window(window, names) for window in windows))
+
+
+@router.get("/observability/forwarding-quality", tags=["observability"], deprecated=True)
+async def get_forwarding_quality(snapshot: Annotated[_Snapshot, Depends(_forwarding_snapshot)]) -> Report:
+    """Read the combined v1 compatibility snapshot. Retired unknown counters are always zero."""
+    now, windows, names = snapshot
+    return Report(as_of=now, windows=tuple(quality_window(window, names) for window in windows))
 
 
 class RoutingStatsItem(BaseModel, frozen=True):

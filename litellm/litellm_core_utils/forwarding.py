@@ -33,6 +33,7 @@ _TERMINAL_TYPES: Final = (
     b"response.completed",
     b"response.incomplete",
     b"response.failed",
+    b"response.cancelled",
     b"message_stop",
     b'"error"',
 )
@@ -53,7 +54,14 @@ def selected(model: object, channel: object, identifier: object, api_base: objec
 
 
 class StreamEnd:
-    def __init__(self) -> None:
+    def __init__(self, path: str = "") -> None:
+        self._terminal: Final = (
+            "response.completed"
+            if path.endswith("/responses")
+            else "message_stop"
+            if path.endswith("/messages")
+            else "[DONE]"
+        )
         self.complete = False
         self.error = False
         self._tail = b""
@@ -69,11 +77,20 @@ class StreamEnd:
             self._line(line)
 
     def _line(self, line: bytes) -> None:
+        if line.startswith(b"event:") and line[6:].strip() in (
+            b"error",
+            b"response.failed",
+            b"response.cancelled",
+            b"response.incomplete",
+        ):
+            self.error = True
+            return
         if not line.startswith(b"data:"):
             return
         payload: Final = line[5:].strip()
         if payload == b"[DONE]":
-            self.complete = True
+            if self._terminal == "[DONE]":
+                self.complete = True
             return
         if not any(marker in payload for marker in _TERMINAL_TYPES):
             return
@@ -82,9 +99,12 @@ class StreamEnd:
         except ValidationError:
             return
         kind: Final = event.get("type")
-        if kind in ("response.completed", "response.incomplete", "message_stop"):
+        if kind == self._terminal:
             self.complete = True
-        if kind in ("error", "response.failed") or event.get("error") is not None:
+        if (
+            kind in ("error", "response.failed", "response.cancelled", "response.incomplete")
+            or event.get("error") is not None
+        ):
             self.error = True
 
 
@@ -140,7 +160,7 @@ async def _received(response: httpx.Response) -> None:
     plain: Final = response.headers.get("content-encoding") in (None, "identity")
     known_stream: Final = is_sse and plain and response.request.url.path.rstrip("/").endswith(_ENDPOINTS[:3])
     if response.is_success and known_stream and isinstance(response.stream, httpx.AsyncByteStream):
-        end: Final = StreamEnd()
+        end: Final = StreamEnd(response.request.url.path.rstrip("/"))
         response.stream = _ObservedStream(response.stream, end)  # rebind-ok: HTTPX response hooks wrap the same stream
         trace.received(response.status_code, end)
     else:
