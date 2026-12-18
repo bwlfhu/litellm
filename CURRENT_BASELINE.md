@@ -1,5 +1,15 @@
 # Current Production Baseline
 
+2026 年 12 月 18 日北京时间 17:12:17，生产 `litellm` 完成 Helm revision `69` 滚动发布。分支 `litellm_forwarding_quality`，运行时代码 `b6d721effe2cec3c66ca167df2c42356a55d6da9`。镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.b6d721effe2@sha256:179f009dbc62d7b3dee67e334b35a1de728c4271ac5c0f4acba31514baa3f927`。四个副本均 Ready，验收时零重启，八个运行文件逐副本校验通过。发布只改镜像和四项发布标记，配置未变，无数据库迁移。
+
+v2 将外部终态和通道诊断分为两个只读接口，见[统计契约与联调记录](docs/diagnostics/forwarding-quality.zh-CN.md)。四个副本均验证未授权拒绝、重复读取、三类数量闭合、v1 兼容和历史回读。12 月 17 日 20:40、20:50 和 21:00 开始的窗口均完整，最终失败数与请求总数分别为 193/1468、171/1053、100/985。第三个窗口原来的一次未归因终态已计入失败。
+
+12 月 18 日 15:30 至 16:40 的七个窗口数量均闭合。其中 15:40 和 16:10 开始的窗口分别只有 17 和 18 个半分钟区间达到四个工作进程心跳要求，`complete=false`。其他五个均完整。17:00 至 17:10 的窗口采集到 1286 个外部终态和 1324 次尝试。日汇总返回 HTTP 200，旧路由统计返回 17 个部署。
+
+如需回退，保留配置和 Redis 数据，用相同 chart 将镜像恢复到 revision `68` 的摘要。旧版无法识别 v2 分队列心跳，回退后的过渡窗口不能作为恢复依据。
+
+## 转发质量 v1 完整性修订
+
 2026-12-17 北京时间 22:28:12，生产 `litellm` 完成 Helm revision `68` 滚动发布。运行时代码为 `9bee3c56527`，镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.9bee3c56527@sha256:2c75bb3e8e1ab59f7042e2fa7e2a11dae510e3b3db15d288450bef1a3fd51df5`。基于 revision `67` 的镜像更新两个统计文件，四副本均 Ready，启动后零重启，逐副本文件哈希匹配。配置与发布前一致，无数据库迁移。
 
 `complete` 只判断外部请求终态，`attempts_complete` 独立判断通道尝试。四个生产副本对 20:40 和 20:50 开始的两个十分钟窗口均返回 `complete=true`、`attempts_complete=false`，未知尝试分别为 32 和 29。21:00 开始的窗口仍有一次未知终态，`complete=false`。重复拉取结果一致。详见[统计契约](docs/diagnostics/forwarding-quality.zh-CN.md)。
