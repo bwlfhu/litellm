@@ -1,5 +1,11 @@
 # Current Production Baseline
 
+2026 年 12 月 23 日北京时间 00:53:27，生产 `litellm` 完成 Helm revision `71` 的滚动发布。分支 `litellm_upgrade_v11142`，官方版本 `v1.114.2`，运行时代码 `56dc8f2663c46b8fae2541c5e873d8d5a24a77c6`。四个副本均 Ready，验收时零重启，每个副本的 26 个定制运行文件校验通过。
+
+数据库已完成 278 项迁移，无失败迁移或无效索引。保留转发质量 v1 和 v2，移除将显式关闭思考改成自适应的特例。保留账本写入，禁用应用启动迁移和延迟破坏性迁移。回退基准是 revision `70` 的镜像和配置，保留新数据库。详见 [v1.114.2 发布记录](docs/upgrades/v1.114.2/PRODUCTION_RELEASE.zh-CN.md)。
+
+## 转发质量 v2 发布
+
 2026 年 12 月 18 日北京时间 17:12:17，生产 `litellm` 完成 Helm revision `69` 滚动发布。分支 `litellm_forwarding_quality`，运行时代码 `b6d721effe2cec3c66ca167df2c42356a55d6da9`。镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.b6d721effe2@sha256:179f009dbc62d7b3dee67e334b35a1de728c4271ac5c0f4acba31514baa3f927`。四个副本均 Ready，验收时零重启，八个运行文件逐副本校验通过。发布只改镜像和四项发布标记，配置未变，无数据库迁移。
 
 v2 将外部终态和通道诊断分为两个只读接口，见[统计契约与联调记录](docs/diagnostics/forwarding-quality.zh-CN.md)。四个副本均验证未授权拒绝、重复读取、三类数量闭合、v1 兼容和历史回读。12 月 17 日 20:40、20:50 和 21:00 开始的窗口均完整，最终失败数与请求总数分别为 193/1468、171/1053、100/985。第三个窗口原来的一次未归因终态已计入失败。
