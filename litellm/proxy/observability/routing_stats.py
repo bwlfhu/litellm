@@ -423,7 +423,7 @@ class RoutingStatsLogger(CustomLogger):
     def update_redis_cache(self, redis_cache: RedisCache) -> None:
         self._store = RoutingStatsStore(redis_cache=redis_cache)
 
-    def log_pre_api_call(self, model: str, messages: Sequence[object], kwargs: Mapping[str, object]) -> None:
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
         if observation.get() is not None:
             return
         metadata: Final = self._metadata(kwargs)

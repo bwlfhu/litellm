@@ -2111,10 +2111,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         user_api_key_cache=user_api_key_cache,
     )
 
-    workers: Final = os.getenv("LITELLM_FORWARDING_WORKERS", "")
+    worker_setting: Final = os.getenv("LITELLM_FORWARDING_WORKERS", "")
+    workers: Final = int(worker_setting) if worker_setting.isdecimal() and len(worker_setting) <= 6 else 0
     app.state.forwarding = None
-    if redis_usage_cache is not None and workers.isdecimal() and len(workers) <= 6 and int(workers) > 0:
-        collector: Final = Collector(redis_usage_cache, int(workers))
+    if redis_usage_cache is not None and workers > 0:
+        collector: Final = Collector(redis_usage_cache, workers)
         await resources.enter_async_context(collector.run())
         app.state.forwarding = collector
     ProxyStartupEvent.attach_router_to_prompt_injection_detectors(llm_router=llm_router)
