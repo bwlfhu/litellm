@@ -256,6 +256,11 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
+    from litellm.proxy.mcp_server.oauth_utils import (
+        ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        stamp_admin_oauth_url_trust,
+        strip_admin_oauth_url_trust,
+    )
     from litellm.proxy.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
         authorize_mcp_server,
@@ -278,6 +283,7 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+    from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -389,7 +395,7 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
-    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset] = frozenset(NewMCPServerRequest.model_fields)
+    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
         """Validate submission payload against admin-configured mcp_required_fields."""
@@ -699,7 +705,7 @@ if MCP_AVAILABLE:
         return redacted_server.model_copy(
             update={
                 "mcp_info": {
-                    **(redacted_server.mcp_info or {}),
+                    **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
                 }
@@ -1076,6 +1082,7 @@ if MCP_AVAILABLE:
             timeout=payload.timeout,
             max_concurrent_requests=payload.max_concurrent_requests,
             rpm=payload.rpm,
+            events=payload.events,
         )
 
     def get_prisma_client_or_throw(message: str):
@@ -1131,7 +1138,7 @@ if MCP_AVAILABLE:
         )
         from litellm.proxy.proxy_server import prisma_client
 
-        access_groups: Final = set()
+        access_groups: Final = set[str]()
 
         # Get from config-loaded servers
         for server in global_mcp_server_manager.config_mcp_servers.values():
@@ -1646,6 +1653,7 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
+        payload.mcp_info = strip_admin_oauth_url_trust(payload.mcp_info)
 
         try:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
@@ -2082,6 +2090,7 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.active
         payload.submitted_by = None
         payload.submitted_at = None
+        payload.mcp_info = stamp_admin_oauth_url_trust(payload.mcp_info, payload=payload)
 
         # The database write is the commit point: if it fails nothing was
         # persisted and the request is a genuine failure.
@@ -2378,13 +2387,13 @@ if MCP_AVAILABLE:
                             # no key supplied).
                             pass
                         else:
-                            return UserAPIKeyAuth()
+                            return MCPUnsignedCaller()
                     else:
                         # /authorize and other PKCE-flow GETs are safe to
                         # bypass: PKCE binds the upstream issuer's ``code``
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
-                        return UserAPIKeyAuth()
+                        return MCPUnsignedCaller()
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request
@@ -2975,7 +2984,7 @@ if MCP_AVAILABLE:
 
     @catalog_operation(lambda: global_mcp_server_manager)
     async def _authorize_and_fetch_mcp_server(
-        prisma_client,
+        prisma_client: "PrismaClient",
         user_api_key_dict: UserAPIKeyAuth,
         server_id: str,
     ) -> LiteLLM_MCPServerTable:
@@ -3319,12 +3328,22 @@ if MCP_AVAILABLE:
                     },
                 )
 
+        cred_url_keys_updated: Final = (
+            "credentials" in payload_fields_set
+            and isinstance(payload.credentials, Mapping)
+            and bool({"token_exchange_endpoint", "id_jag_resource_token_endpoint"} & payload.credentials.keys())
+        )
+        url_fields_updated: Final = cred_url_keys_updated or any(
+            f in payload_fields_set for f in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
+        )
+
         # try to update the mcp server
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):

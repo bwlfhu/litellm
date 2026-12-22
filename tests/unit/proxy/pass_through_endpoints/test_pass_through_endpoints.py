@@ -6,12 +6,13 @@ import json
 import logging
 import os
 import sys
+import threading
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
@@ -28,6 +29,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import FormData, Headers, QueryParams
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.types import Message
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -35,15 +37,18 @@ from litellm.caching.dual_cache import DualCache
 from litellm.constants import ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH, ANTHROPIC_MAX_USER_ID_LENGTH, DEFAULT_REQUEST_TIMEOUT_SECONDS
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+from litellm.proxy.hooks.parallel_request_limiter_v3 import atomic_check_and_increment_by_n
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend, EntitySpendCounterKeys
@@ -88,9 +93,11 @@ from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.rate_limits import RateLimitScope
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
@@ -102,6 +109,7 @@ from tests._master_key import MASTER_KEY
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
+from pathlib import Path
 
 MESSAGE_START_SSE_FRAME = b'event: message_start\ndata: {"type": "message_start"}\n\n'
 PROTOCOL_CONSTRAINED_PASS_THROUGH_ROUTES: Final = MappingProxyType(
@@ -1953,6 +1961,91 @@ async def test_pass_through_request_uses_resolved_timeout():
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_logs_anthropic_base64_source_as_placeholder_and_forwards_it_whole():
+    image: Final = "QUJD" * 4096
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 16,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}},
+                    {"type": "text", "text": "What is this?"},
+                ],
+            }
+        ],
+    }
+    logging_obj, sent_body = await _send_pass_through_with_upstream_down(body)
+
+    logged: Final = (
+        logging_obj.model_call_details["messages"][0]["content"],
+        logging_obj.model_call_details["input"][0]["content"],
+    )
+    assert all(image not in text and "[base64_data truncated: 12.0KB]" in text for text in logged)
+    assert json.loads(sent_body)["messages"][0]["content"][0]["source"]["data"] == image
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_copies_a_long_history_for_logging_off_the_event_loop():
+    turns: Final = tuple(
+        {"role": "user" if turn % 2 == 0 else "assistant", "content": f"turn {turn} " + "x" * 1_000}
+        for turn in range(300)
+    )
+    body: Final = {"model": "claude-haiku-5-5", "max_tokens": 16, "messages": list(turns)}
+    scan_threads: Final[list[int]] = []
+    original_scan: Final = logging_utils._truncate_base64_in_string
+
+    def recording_scan(value: str) -> str:
+        scan_threads.append(threading.get_ident())
+        return original_scan(value)
+
+    with patch.object(logging_utils, "_truncate_base64_in_string", recording_scan):
+        logging_obj, _ = await _send_pass_through_with_upstream_down(body)
+
+    assert scan_threads
+    assert threading.get_ident() not in scan_threads
+    assert all(
+        "turn 299 " in logging_obj.model_call_details[field][0]["content"] for field in ("messages", "input")
+    )
+
+
+async def _send_pass_through_with_upstream_down(body: dict[str, object]) -> tuple[LiteLLMLoggingObj, bytes]:
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    sent_bodies: Final[list[bytes]] = []
+    logging_objs: Final[list[LiteLLMLoggingObj]] = []
+
+    def refuse_upstream(upstream_request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(upstream_request.read())
+        raise httpx.ConnectError("upstream down", request=upstream_request)
+
+    def capture_logging_obj(**kwargs):
+        logging_objs.append(kwargs["data"]["litellm_logging_obj"])
+        return kwargs["data"]
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client") as mock_get_client,
+    ):
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=capture_logging_obj)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_get_client.return_value.client = httpx.AsyncClient(transport=httpx.MockTransport(refuse_upstream))
+        with pytest.raises(ProxyException):
+            await pass_through_request(
+                request=mock_request,
+                target="http://test.com/v1/messages",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(),
+                custom_body=body,
+            )
+    return logging_objs[0], sent_bodies[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("allow_client_pricing_override", [True, False])
 async def test_pass_through_request_strips_client_guardrail_information(allow_client_pricing_override: bool):
     mock_request = MagicMock(spec=Request)
@@ -1982,7 +2075,7 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
             )
 
     hooked_body: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]
-    assert hooked_body["metadata"] == {"trace_id": "keep-me"}
+    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None}
     assert ("input_cost_per_token" in hooked_body) is allow_client_pricing_override
 
 
@@ -2199,18 +2292,17 @@ async def test_pass_through_request_contains_proxy_server_request_in_kwargs():
                         mock_request.headers = Headers({})
                         mock_request.query_params = QueryParams({})
 
-                        # Create mock user API key dict
-                        mock_user_api_key_dict = MagicMock()
-                        mock_user_api_key_dict.api_key = "test-api-key"
-                        mock_user_api_key_dict.key_alias = "test-alias"
-                        mock_user_api_key_dict.is_session_token = False
-                        mock_user_api_key_dict.user_email = "test@example.com"
-                        mock_user_api_key_dict.user_id = "test-user-id"
-                        mock_user_api_key_dict.team_id = "test-team-id"
-                        mock_user_api_key_dict.org_id = "test-org-id"
-                        mock_user_api_key_dict.team_alias = "test-team-alias"
-                        mock_user_api_key_dict.end_user_id = "test-end-user-id"
-                        mock_user_api_key_dict.request_route = "/api/endpoint"
+                        mock_user_api_key_dict = UserAPIKeyAuth(
+                            api_key="test-api-key",
+                            key_alias="test-alias",
+                            user_email="test@example.com",
+                            user_id="test-user-id",
+                            team_id="test-team-id",
+                            org_id="test-org-id",
+                            team_alias="test-team-alias",
+                            end_user_id="test-end-user-id",
+                            request_route="/api/endpoint",
+                        )
 
                         # Call pass_through_request (the parent method)
                         await pass_through_request(
@@ -2308,7 +2400,7 @@ async def test_pass_through_request_streaming_marks_logging_obj_as_stream():
                     request=mock_request,
                     target="http://target-api.com/v1/messages",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                     stream=True,
                 )
 
@@ -2376,7 +2468,7 @@ async def test_pass_through_request_preserves_caller_streaming_request_field(bod
                     request=mock_request,
                     target="https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                     stream=True,
                 )
 
@@ -2439,7 +2531,7 @@ async def test_streaming_pass_through_drops_marker_after_hook_rebuilds_body_from
                     request=mock_request,
                     target="https://api.openai.com/v1/chat/completions",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                 )
 
                 upstream_json = async_client.build_request.call_args.kwargs["json"]
@@ -2515,7 +2607,7 @@ async def test_passthrough_guardrails_follow_effective_relay_stream_decision(
                     request=mock_request,
                     target="http://upstream.test/guardrail-stream-scope",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                     stream=route_stream,
                 )
                 hook_data: Final[dict[str, object]] = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]
@@ -2587,7 +2679,7 @@ async def test_pass_through_request_sse_response_marks_logging_obj_as_stream():
                     request=mock_request,
                     target="http://target-api.com/v1/messages",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                     stream=False,
                 )
 
@@ -3566,8 +3658,7 @@ async def test_pass_through_request_query_params_forwarding():
                         mock_request.query_params = QueryParams([("api-version", "2025-01-01-preview")])
 
                         # Create mock user API key dict
-                        mock_user_api_key_dict = MagicMock()
-                        mock_user_api_key_dict.api_key = MASTER_KEY
+                        mock_user_api_key_dict = UserAPIKeyAuth(api_key=MASTER_KEY)
 
                         # Call pass_through_request
                         await pass_through_request(
@@ -3666,7 +3757,7 @@ async def _run_pass_through_and_capture_wire_url(
                 request=mock_request,
                 target=target,
                 custom_headers={},
-                user_api_key_dict=user_api_key_dict if user_api_key_dict is not None else MagicMock(),
+                user_api_key_dict=user_api_key_dict if user_api_key_dict is not None else UserAPIKeyAuth(),
                 merge_query_params=merge_query_params,
                 default_query_params=default_query_params,
                 custom_llm_provider=custom_llm_provider,
@@ -3891,7 +3982,7 @@ async def test_pass_through_request_follows_redirect_to_final_response(httpx_tra
 
     mock_request.body = mock_body
 
-    mock_user_api_key_dict = MagicMock()
+    mock_user_api_key_dict = UserAPIKeyAuth()
 
     with respx.mock(assert_all_called=True) as upstream:
         upstream.get("https://upstream.test/redirect/1").respond(302, headers={"Location": "/get"})
@@ -4415,8 +4506,7 @@ async def test_pass_through_request_non_streaming_uses_content_for_state_raw_bod
     setattr(mock_request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_signed)
     mock_request.body = AsyncMock(return_value=json.dumps(parsed_from_wire).encode("utf-8"))
 
-    mock_user = MagicMock()
-    mock_user.api_key = "sk-test"
+    mock_user = UserAPIKeyAuth(api_key="sk-test")
 
     upstream = httpx.Response(
         status_code=200,
@@ -4488,8 +4578,7 @@ async def test_pass_through_request_streaming_uses_content_for_state_raw_body():
     setattr(mock_request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_signed)
     mock_request.body = AsyncMock(return_value=json.dumps(parsed_from_wire).encode("utf-8"))
 
-    mock_user = MagicMock()
-    mock_user.api_key = "sk-test"
+    mock_user = UserAPIKeyAuth(api_key="sk-test")
 
     mock_built = MagicMock()
     mock_async_client = AsyncMock()
@@ -5148,7 +5237,7 @@ async def test_pass_through_request_non_streaming_upstream_error_returned_unchan
                         request=mock_request,
                         target="http://target-api.com/api/denied",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                     )
                     await asyncio.sleep(0)
 
@@ -5234,7 +5323,7 @@ async def test_pass_through_request_upstream_error_failure_hook_exception_is_swa
                         request=mock_request,
                         target="http://target-api.com/api/denied",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                     )
                     await asyncio.sleep(0)
 
@@ -5283,7 +5372,7 @@ async def test_pass_through_request_streaming_upstream_error_returned_unchanged(
                     request=mock_request,
                     target="http://target-api.com/api/stream-denied",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                     stream=True,
                 )
 
@@ -5373,7 +5462,7 @@ async def test_pass_through_request_non_streaming_upstream_error_body_logged_and
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:generateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                     )
 
     warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
@@ -5428,7 +5517,7 @@ async def test_pass_through_request_streaming_upstream_error_body_reaches_client
                     request=_upstream_error_request(),
                     target="http://target-api.com/v1beta/models/claude-nope-9:streamGenerateContent",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                     stream=True,
                 )
 
@@ -5481,7 +5570,7 @@ async def test_truncate_upstream_error_body_caps_at_log_limit():
                     request=_upstream_error_request(),
                     target="http://target-api.com/api/big-error",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=UserAPIKeyAuth(),
                 )
 
     detail: Final = mock_proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"].detail
@@ -5523,7 +5612,7 @@ async def test_pass_through_request_upstream_error_log_strips_provider_key_from_
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:generateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                     )
 
     upstream_warnings: Final = [
@@ -5665,7 +5754,7 @@ async def test_pass_through_request_streaming_upstream_error_reads_only_preview_
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:streamGenerateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                         stream=True,
                     )
 
@@ -5730,7 +5819,7 @@ async def test_pass_through_request_streaming_upstream_error_single_large_chunk_
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:streamGenerateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                         stream=True,
                     )
 
@@ -5802,7 +5891,7 @@ async def test_pass_through_request_streaming_upstream_error_body_read_failure_k
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:streamGenerateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                         stream=True,
                     )
 
@@ -5885,7 +5974,7 @@ async def test_pass_through_request_streaming_upstream_error_gzip_read_failure_r
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:streamGenerateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                         stream=True,
                     )
 
@@ -5939,7 +6028,7 @@ async def test_pass_through_request_streaming_upstream_error_gzip_body_decoded_f
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:streamGenerateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                         stream=True,
                     )
 
@@ -5992,7 +6081,7 @@ async def test_pass_through_request_upstream_error_body_sanitized_against_log_fo
                         request=_upstream_error_request(),
                         target="http://target-api.com/v1beta/models/claude-nope-9:generateContent",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                     )
 
     upstream_warnings: Final = [
@@ -6131,7 +6220,7 @@ async def test_pass_through_request_non_streaming_success_unchanged():
                         request=mock_request,
                         target="http://target-api.com/api/success",
                         custom_headers={},
-                        user_api_key_dict=MagicMock(),
+                        user_api_key_dict=UserAPIKeyAuth(),
                     )
                     await asyncio.sleep(0)
 
@@ -6496,8 +6585,11 @@ async def test_pass_through_request_propagates_active_trace_context(span_source:
     assert propagated.get_span_context().span_id == span.get_span_context().span_id
 
 
-async def _relay_with_trace_headers(inbound_headers: dict[str, str], forward_headers: bool):
+async def _relay_with_trace_headers(
+    inbound_headers: dict[str, str] | Headers, forward_headers: bool, *, preserve_trace_context: bool = False
+):
     from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
     captured: dict[str, httpx.Headers] = {}
 
@@ -6510,16 +6602,17 @@ async def _relay_with_trace_headers(inbound_headers: dict[str, str], forward_hea
     try:
         with ExitStack() as stack:
             _enter_relay_logging_mocks(stack, {})
-            span = tracer.start_span("litellm_request")
+            span = tracer.start_span("litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers))
             stack.callback(span.end)
             request = _relay_client_request(method="POST")
-            request.headers = Headers(inbound_headers)
+            request.headers = inbound_headers if isinstance(inbound_headers, Headers) else Headers(inbound_headers)
             response = await pass_through_request(
                 request=request,
                 target="http://internal-api.test/v1/generate",
                 custom_headers={},
                 user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", parent_otel_span=span),
                 forward_headers=forward_headers,
+                preserve_trace_context=preserve_trace_context,
             )
     finally:
         cleanup()
@@ -6541,6 +6634,44 @@ async def test_pass_through_request_keeps_x_pass_trace_headers_when_otel_span_is
     assert upstream_headers["traceparent"] == caller_traceparent
     assert upstream_headers["tracestate"] == "vendor=caller"
     assert format(span.get_span_context().trace_id, "032x") not in upstream_headers["traceparent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [False, True])
+async def test_pass_through_request_preserves_caller_trace_context_when_enabled(forward_headers: bool):
+    caller_traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {"traceparent": caller_traceparent, "tracestate": "vendor=caller", "baggage": "key=value"},
+        forward_headers=forward_headers,
+        preserve_trace_context=True,
+    )
+
+    assert upstream_headers["traceparent"] == caller_traceparent
+    assert upstream_headers["tracestate"] == "vendor=caller"
+    assert upstream_headers.get("baggage") == ("key=value" if forward_headers else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [False, True])
+async def test_pass_through_request_preserves_multiple_tracestate_values(forward_headers: bool):
+    upstream_headers, _ = await _relay_with_trace_headers(
+        Headers(raw=[(b"tracestate", b"first=value"), (b"tracestate", b"second=value")]),
+        forward_headers=forward_headers,
+        preserve_trace_context=True,
+    )
+
+    assert upstream_headers["tracestate"] == "first=value,second=value"
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_does_not_inject_proxy_trace_context_when_preserving():
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {"x-pass-anthropic-beta": "beta-1"}, forward_headers=False, preserve_trace_context=True
+    )
+
+    assert "traceparent" not in upstream_headers
+    assert "tracestate" not in upstream_headers
+    assert upstream_headers["anthropic-beta"] == "beta-1"
 
 
 @pytest.mark.asyncio
@@ -7041,6 +7172,116 @@ async def test_pass_through_keeps_the_user_id_from_routes_a_guardrail_scans(
     assert relayed == (
         {**body_without_client_fields, "metadata": {"user_id": "user-1"}} if forwarded else body_without_client_fields
     )
+
+
+_MISTRAL_CHAT_BODY: Final = MappingProxyType(
+    {"model": "devstral-latest", "messages": [{"role": "user", "content": "hi"}]}
+)
+_VIBE_METADATA: Final = MappingProxyType({"call_source": "vibe_code", "call_type": "main_call", "host_kind": "local"})
+
+
+@pytest.fixture
+def no_configured_mistral_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MISTRAL_API_BASE", raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    "target, forwarded",
+    [
+        ("https://api.mistral.ai/v1/chat/completions", True),
+        ("https://api.mistral.ai/v1/chat/completions/", True),
+        ("https://api.mistral.ai/v1/models", False),
+        ("https://other-vendor.test/v1/chat/completions", False),
+    ],
+    ids=["chat-completions", "chat-completions-trailing-slash", "other-mistral-path", "other-vendor"],
+)
+async def test_pass_through_forwards_the_client_metadata_to_mistral_chat_completions(
+    stream: bool, target: str, forwarded: bool
+) -> None:
+    client_body: Final = MappingProxyType(
+        {**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA), **({"stream": True} if stream else {})}
+    )
+    body_without_metadata: Final = {k: v for k, v in client_body.items() if k != "metadata"}
+
+    relayed: Final = await _relay_through_pass_through(client_body, target, guardrails_config=None)
+
+    assert relayed == (client_body if forwarded else body_without_metadata)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target, forwarded",
+    [
+        ("http://mistral-gateway.test:8080/v1/chat/completions", True),
+        ("http://mistral-gateway.test:9090/v1/chat/completions", False),
+    ],
+    ids=["configured-upstream", "other-port"],
+)
+async def test_pass_through_treats_the_configured_mistral_base_as_mistral(
+    monkeypatch: pytest.MonkeyPatch, target: str, forwarded: bool
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_BASE", "http://mistral-gateway.test:8080")
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA)})
+
+    relayed: Final = await _relay_through_pass_through(client_body, target, guardrails_config=None)
+
+    assert relayed == (client_body if forwarded else _MISTRAL_CHAT_BODY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+@pytest.mark.parametrize(
+    "client_metadata, forwarded_metadata",
+    [
+        ({**_VIBE_METADATA, "tags": ["team-a"], "trace": {"id": "t1"}, "attempt": 2}, dict(_VIBE_METADATA)),
+        ({"tags": ["team-a"]}, None),
+    ],
+    ids=["mixed-with-strings", "no-strings"],
+)
+async def test_pass_through_forwards_only_string_metadata_values_to_mistral(
+    client_metadata: dict[str, object], forwarded_metadata: dict[str, str] | None
+) -> None:
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": client_metadata})
+
+    relayed: Final = await _relay_through_pass_through(
+        client_body, "https://api.mistral.ai/v1/chat/completions", guardrails_config=None
+    )
+
+    expected_metadata: Final = {} if forwarded_metadata is None else {"metadata": forwarded_metadata}
+    assert relayed == {**_MISTRAL_CHAT_BODY, **expected_metadata}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+async def test_pass_through_forwards_only_the_client_metadata_beside_a_post_call_guardrail() -> None:
+    guardrail: Final = CustomGuardrail(guardrail_name="post-guard", event_hook=GuardrailEventHooks.post_call)
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA)})
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        relayed: Final = await _relay_through_pass_through(
+            client_body, "https://api.mistral.ai/v1/chat/completions", guardrails_config={"post-guard": {}}
+        )
+
+    assert relayed == client_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+async def test_pass_through_keeps_the_mistral_metadata_from_routes_a_guardrail_scans() -> None:
+    guardrail: Final = CustomGuardrail(
+        guardrail_name="pii-guard", default_on=True, event_hook=GuardrailEventHooks.pre_call
+    )
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA)})
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        relayed: Final = await _relay_through_pass_through(
+            client_body, "https://api.mistral.ai/v1/chat/completions", guardrails_config=None
+        )
+
+    assert relayed == _MISTRAL_CHAT_BODY
 
 
 @pytest.mark.asyncio
@@ -7595,6 +7836,65 @@ async def test_websocket_passthrough_forwards_non_ascii_first_frame():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("key_team", "runs"), [("team-a", True), ("team-b", False), (None, False)])
+async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_team, runs):
+    from starlette.websockets import WebSocketState
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail = CustomGuardrail(
+        guardrail_name="team-guard",
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+    )
+    guardrail.team_id = "team-a"
+    decisions = []
+
+    def _pre_call(*, user_api_key_dict, data, call_type, endpoint_type=None):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call))
+        return data
+
+    def _post_call(*, data, user_api_key_dict, response):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call))
+
+    websocket = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.headers = {}
+    websocket.client_state = WebSocketState.CONNECTED
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+            return_value=FakeUpstreamConnect(FakeUpstreamWebSocket("{}")),
+        ),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
+    ):
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
+        mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
+        mock_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: async_coroutine.close()
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(team_id=key_team),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    assert decisions == [runs, runs]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("forward_headers", [True, False])
 @pytest.mark.parametrize("span_source", ["auth_parent_span", "ambient_span"])
 async def test_websocket_passthrough_propagates_active_trace_context(
@@ -8108,6 +8408,48 @@ async def test_websocket_passthrough_does_not_relay_unsendable_upstream_close(rc
             accept_websocket=False,
         )
 
+    websocket.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "reason"), [(1000, ""), (1006, "connection died")], ids=["normal", "abnormal"])
+async def test_websocket_passthrough_closes_the_client_before_its_release_waits_for_turn_logging(
+    code: int, reason: str
+) -> None:
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    upstream_ws: Final = ClosingUpstreamWebSocket(
+        ConnectionClosedError(rcvd=Close(code, reason), sent=None, rcvd_then_sent=None)
+    )
+    websocket: Final = _client_websocket(_pending_receive)
+    release_started: Final = asyncio.Event()
+    release_may_finish: Final = asyncio.Event()
+
+    async def release_waiting_for_turn_logging(*args: object) -> None:
+        release_started.set()
+        await release_may_finish.wait()
+
+    with _patched_websocket_passthrough_environment(upstream_ws) as proxy_logging:
+        proxy_logging.arelease_responses_websocket_slot = AsyncMock(side_effect=release_waiting_for_turn_logging)
+        session: Final = asyncio.create_task(
+            websocket_passthrough_request(
+                websocket=websocket,
+                target="wss://api.openai.com/v1/responses",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=UserAPIKeyAuth(),
+                forward_headers=False,
+                endpoint="/openai_passthrough/v1/responses",
+                accept_websocket=False,
+                upstream_frame_kind=openai_websocket_frame_kind,
+            )
+        )
+        await asyncio.wait_for(release_started.wait(), timeout=10)
+        closes_while_the_release_waited: Final = tuple(websocket.close.await_args_list)
+        release_may_finish.set()
+        await asyncio.wait_for(session, timeout=10)
+
+    assert closes_while_the_release_waited == (call(),)
     websocket.close.assert_awaited_once_with()
 
 
@@ -8897,6 +9239,12 @@ async def test_websocket_passthrough_frees_one_legacy_parallel_slot_only_when_th
             )
         proxy_logging.pre_call_hook = AsyncMock(side_effect=admit)
         proxy_logging.arelease_responses_websocket_slot = proxy_logging_obj.arelease_responses_websocket_slot
+        proxy_logging.leave_responses_websocket_reservation_to_close = (
+            proxy_logging_obj.leave_responses_websocket_reservation_to_close
+        )
+        proxy_logging.arelease_refused_responses_websocket_slot = (
+            proxy_logging_obj.arelease_refused_responses_websocket_slot
+        )
         worker.ensure_initialized_and_enqueue = MagicMock(
             side_effect=lambda async_coroutine: logged_rows.append(asyncio.create_task(async_coroutine))
         )
@@ -8919,6 +9267,423 @@ async def test_websocket_passthrough_frees_one_legacy_parallel_slot_only_when_th
 
     assert len(logged_rows) == len(models)
     assert (seen_while_open, after_close) == (while_open, (True, False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_replies", "answers_due", "rows_and_sessions_after_close"),
+    [
+        pytest.param([_responses_turn("gpt-5.4-mini")], None, (1, (True, False)), id="turn_finished"),
+        pytest.param([], (0, 0), (0, (False, False)), id="turn_left_unfinished"),
+    ],
+)
+async def test_websocket_passthrough_gives_back_its_tpm_reservation_only_once_its_turns_finish(
+    upstream_replies: Sequence[Sequence[str]],
+    answers_due: Sequence[int] | None,
+    rows_and_sessions_after_close: tuple[int, tuple[bool, bool]],
+):
+    limiter_cache: Final = DualCache()
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(limiter_cache))
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
+    key: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-tpm-socket"), tpm_limit=100, metadata={"default_estimated_output_tokens": 60}
+    )
+    logged_rows: Final[list[asyncio.Task[None]]] = []
+
+    async def admit(user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object], call_type: str) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=limiter_cache, data=dict(data), call_type=call_type
+        )
+
+    async def log_row(**row: object) -> None:
+        await limiter.async_log_success_event(
+            kwargs=row, response_obj=None, start_time=row["start_time"], end_time=row["end_time"]
+        )
+
+    async def opens_another_session() -> bool:
+        await asyncio.gather(*logged_rows)
+        try:
+            await asyncio.create_task(
+                admit(key, {"litellm_call_id": str(uuid.uuid4())}, "pass_through_endpoint"),
+                context=contextvars.Context(),
+            )
+        except ProxyRateLimitError:
+            return False
+        return True
+
+    client: Final = _turn_taking_client(
+        [json.dumps({"type": "response.create", "model": "gpt-5.4-mini"})],
+        answered_by='"response.completed"',
+        answers_due=answers_due,
+    )
+    take_frame: Final = client.receive
+    while_open: Final[list[bool]] = []
+
+    async def receive() -> Mapping[str, str | bytes]:
+        message: Final = await take_frame()
+        if message["type"] == "websocket.disconnect":
+            while_open.append(await opens_another_session())
+        return message
+
+    client.receive = receive
+
+    with (
+        _patched_websocket_passthrough_environment(ScriptedUpstreamWebSocket(replies=upstream_replies)) as proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as worker,
+        patch(SUCCESS_HANDLER, new_callable=AsyncMock, side_effect=log_row),
+    ):
+        proxy_logging.pre_call_hook = AsyncMock(side_effect=admit)
+        proxy_logging.arelease_responses_websocket_slot = proxy_logging_obj.arelease_responses_websocket_slot
+        proxy_logging.leave_responses_websocket_reservation_to_close = (
+            proxy_logging_obj.leave_responses_websocket_reservation_to_close
+        )
+        proxy_logging.arelease_refused_responses_websocket_slot = (
+            proxy_logging_obj.arelease_refused_responses_websocket_slot
+        )
+        worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: logged_rows.append(asyncio.create_task(async_coroutine))
+        )
+        await asyncio.wait_for(
+            websocket_passthrough_request(
+                websocket=client,
+                target="wss://api.openai.com/v1/responses",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=key,
+                forward_headers=False,
+                endpoint="/openai_passthrough/v1/responses",
+                accept_websocket=False,
+                client_frame_model_gate=RecordingFrameModelGate(),
+                upstream_frame_kind=openai_websocket_frame_kind,
+                walkout_turn_drain_seconds=0.05,
+            ),
+            timeout=10,
+        )
+    after_close: Final = (await opens_another_session(), await opens_another_session())
+
+    assert while_open == [False]
+    assert (len(logged_rows), after_close) == rows_and_sessions_after_close
+
+
+@dataclass(frozen=True, slots=True)
+class _TpmLimitedKey:
+    limiter: RustParallelRequestLimiter
+    cache: DualCache
+    key: UserAPIKeyAuth
+    proxy_logging_obj: ProxyLogging
+
+    @classmethod
+    def new(cls, api_key: str) -> "_TpmLimitedKey":
+        cache: Final = DualCache()
+        limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(cache))
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
+        key: Final = UserAPIKeyAuth(
+            api_key=hash_token(api_key), tpm_limit=100, metadata={"default_estimated_output_tokens": 60}
+        )
+        return cls(limiter=limiter, cache=cache, key=key, proxy_logging_obj=proxy_logging_obj)
+
+    async def admit(self, user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object], call_type: str) -> None:
+        await self.limiter.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=self.cache, data=dict(data), call_type=call_type
+        )
+
+    async def log_row(self, **row: object) -> None:
+        await self.limiter.async_log_success_event(
+            kwargs=row, response_obj=None, start_time=row["start_time"], end_time=row["end_time"]
+        )
+
+    async def admits_another_session(self) -> bool:
+        try:
+            await asyncio.create_task(
+                self.admit(self.key, {"litellm_call_id": str(uuid.uuid4())}, "pass_through_endpoint"),
+                context=contextvars.Context(),
+            )
+        except ProxyRateLimitError:
+            return False
+        return True
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_holds_its_tpm_reservation_until_its_turn_rows_charge_their_usage():
+    limited: Final = _TpmLimitedKey.new("sk-socket-turn-rows")
+    rows: Final[list[asyncio.Task[None]]] = []
+    admitted_while_its_turn_logged: Final[list[bool]] = []
+
+    async def log_row(**row: object) -> None:
+        admitted_while_its_turn_logged.append(await limited.admits_another_session())
+        await limited.log_row(**row)
+
+    async def logged_later(row: Coroutine[object, object, None]) -> None:
+        await asyncio.sleep(0.05)
+        await row
+
+    client: Final = _turn_taking_client(
+        [json.dumps({"type": "response.create", "model": "gpt-5.4-mini"})], answered_by='"response.completed"'
+    )
+    with (
+        _patched_websocket_passthrough_environment(
+            ScriptedUpstreamWebSocket(replies=[_responses_turn("gpt-5.4-mini")])
+        ) as proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as worker,
+        patch(SUCCESS_HANDLER, new_callable=AsyncMock, side_effect=log_row),
+    ):
+        proxy_logging.pre_call_hook = AsyncMock(side_effect=limited.admit)
+        proxy_logging.arelease_responses_websocket_slot = limited.proxy_logging_obj.arelease_responses_websocket_slot
+        proxy_logging.leave_responses_websocket_reservation_to_close = (
+            limited.proxy_logging_obj.leave_responses_websocket_reservation_to_close
+        )
+        proxy_logging.arelease_refused_responses_websocket_slot = (
+            limited.proxy_logging_obj.arelease_refused_responses_websocket_slot
+        )
+        worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: rows.append(asyncio.create_task(logged_later(async_coroutine)))
+        )
+        await asyncio.wait_for(
+            websocket_passthrough_request(
+                websocket=client,
+                target="wss://api.openai.com/v1/responses",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=limited.key,
+                forward_headers=False,
+                endpoint="/openai_passthrough/v1/responses",
+                accept_websocket=False,
+                client_frame_model_gate=RecordingFrameModelGate(),
+                upstream_frame_kind=openai_websocket_frame_kind,
+                walkout_turn_drain_seconds=0.05,
+            ),
+            timeout=10,
+        )
+    await asyncio.gather(*rows)
+
+    assert admitted_while_its_turn_logged == [False]
+    assert await limited.admits_another_session()
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_cancelled_mid_turn_keeps_its_tpm_reservation():
+    limited: Final = _TpmLimitedKey.new("sk-socket-cancelled-mid-turn")
+    upstream_ws: Final = ScriptedUpstreamWebSocket(replies=[[]])
+    client_leaves: Final = asyncio.Event()
+    frames: Final = iter([_received_frame(json.dumps({"type": "response.create", "model": "gpt-5.4-mini"}))])
+
+    async def receive() -> Mapping[str, str | bytes]:
+        frame: Final = next(frames, None)
+        if frame is not None:
+            return frame
+        await client_leaves.wait()
+        return {"type": "websocket.disconnect"}
+
+    async def turn_sent_upstream() -> None:
+        while upstream_ws.send.await_count == 0:
+            await asyncio.sleep(0)
+
+    with _patched_websocket_passthrough_environment(upstream_ws) as proxy_logging:
+        proxy_logging.pre_call_hook = AsyncMock(side_effect=limited.admit)
+        proxy_logging.arelease_responses_websocket_slot = limited.proxy_logging_obj.arelease_responses_websocket_slot
+        proxy_logging.leave_responses_websocket_reservation_to_close = (
+            limited.proxy_logging_obj.leave_responses_websocket_reservation_to_close
+        )
+        proxy_logging.arelease_refused_responses_websocket_slot = (
+            limited.proxy_logging_obj.arelease_refused_responses_websocket_slot
+        )
+        session: Final = asyncio.create_task(
+            websocket_passthrough_request(
+                websocket=_client_websocket(receive),
+                target="wss://api.openai.com/v1/responses",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=limited.key,
+                forward_headers=False,
+                endpoint="/openai_passthrough/v1/responses",
+                accept_websocket=False,
+                client_frame_model_gate=RecordingFrameModelGate(),
+                upstream_frame_kind=openai_websocket_frame_kind,
+            )
+        )
+        await asyncio.wait_for(turn_sent_upstream(), timeout=10)
+        tasks_before_the_cancel: Final = asyncio.all_tasks()
+        session.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await session
+        await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - tasks_before_the_cancel)), timeout=10)
+        admitted_after_the_cancel: Final = await limited.admits_another_session()
+        client_leaves.set()
+        await upstream_ws.close()
+
+    assert not admitted_after_the_cancel
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_without_a_turn_classifier_leaves_its_tpm_reservation_to_its_session_row():
+    limited: Final = _TpmLimitedKey.new("sk-socket-session-row")
+    rows: Final[list[asyncio.Task[None]]] = []
+    session_row_may_log: Final = asyncio.Event()
+
+    async def logged_once_allowed(row: Coroutine[object, object, None]) -> None:
+        await session_row_may_log.wait()
+        await row
+
+    client: Final = _turn_taking_client([json.dumps({"type": "ping"})], answered_by='"pong"')
+    with (
+        _patched_websocket_passthrough_environment(
+            ScriptedUpstreamWebSocket(replies=[[json.dumps({"type": "pong"})]])
+        ) as proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as worker,
+        patch(SUCCESS_HANDLER, new_callable=AsyncMock, side_effect=limited.log_row),
+    ):
+        proxy_logging.pre_call_hook = AsyncMock(side_effect=limited.admit)
+        proxy_logging.arelease_responses_websocket_slot = limited.proxy_logging_obj.arelease_responses_websocket_slot
+        proxy_logging.leave_responses_websocket_reservation_to_close = (
+            limited.proxy_logging_obj.leave_responses_websocket_reservation_to_close
+        )
+        proxy_logging.arelease_refused_responses_websocket_slot = (
+            limited.proxy_logging_obj.arelease_refused_responses_websocket_slot
+        )
+        worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: rows.append(asyncio.create_task(logged_once_allowed(async_coroutine)))
+        )
+        await asyncio.wait_for(
+            websocket_passthrough_request(
+                websocket=client,
+                target="wss://live.example.com/v1/session",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=limited.key,
+                forward_headers=False,
+                endpoint="/live/v1/session",
+                accept_websocket=False,
+            ),
+            timeout=2,
+        )
+        admitted_before_its_session_row: Final = await limited.admits_another_session()
+        session_row_may_log.set()
+        await asyncio.gather(*rows)
+
+    assert (admitted_before_its_session_row, len(rows)) == (False, 1)
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_refused_by_a_later_pre_call_hook_frees_its_tpm_reservation():
+    limiter_cache: Final = DualCache()
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(limiter_cache))
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
+    key: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-refused-socket"), tpm_limit=100, metadata={"default_estimated_output_tokens": 60}
+    )
+
+    async def admit(user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object], call_type: str) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=limiter_cache, data=dict(data), call_type=call_type
+        )
+
+    async def admit_then_refuse(user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object], call_type: str) -> None:
+        await admit(user_api_key_dict, data, call_type)
+        raise HTTPException(status_code=429, detail="Max iterations exceeded")
+
+    async def opens_another_session() -> bool:
+        try:
+            await asyncio.create_task(
+                admit(key, {"litellm_call_id": str(uuid.uuid4())}, "pass_through_endpoint"),
+                context=contextvars.Context(),
+            )
+        except ProxyRateLimitError:
+            return False
+        return True
+
+    async def refused_session() -> None:
+        with _patched_websocket_passthrough_environment(ScriptedUpstreamWebSocket()) as proxy_logging:
+            proxy_logging.pre_call_hook = AsyncMock(side_effect=admit_then_refuse)
+            proxy_logging.arelease_responses_websocket_slot = proxy_logging_obj.arelease_responses_websocket_slot
+            proxy_logging.leave_responses_websocket_reservation_to_close = (
+                proxy_logging_obj.leave_responses_websocket_reservation_to_close
+            )
+            proxy_logging.arelease_refused_responses_websocket_slot = (
+                proxy_logging_obj.arelease_refused_responses_websocket_slot
+            )
+            await websocket_passthrough_request(
+                websocket=_turn_taking_client([], answered_by='"response.completed"'),
+                target="wss://api.openai.com/v1/responses",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=key,
+                forward_headers=False,
+                endpoint="/openai_passthrough/v1/responses",
+                accept_websocket=False,
+            )
+
+    with pytest.raises(HTTPException, match="Max iterations exceeded"):
+        await asyncio.create_task(refused_session(), context=contextvars.Context())
+
+    assert (await opens_another_session(), await opens_another_session()) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_rejected_by_its_upstream_in_a_later_minute_leaves_that_minutes_tpm_alone():
+    clock: Final = [datetime(2026, 11, 9, 12, 0, 0)]
+    limiter_cache: Final = DualCache()
+    limiter: Final = RustParallelRequestLimiter(
+        internal_usage_cache=InternalUsageCache(limiter_cache), time_provider=lambda: clock[-1]
+    )
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
+    key: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-rejected-socket"), tpm_limit=1_000, metadata={"default_estimated_output_tokens": 60}
+    )
+    key_tokens: Final = RateLimitScope("api_key", key.api_key or "").counter("tokens")
+
+    async def admit_then_roll_the_window(
+        user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object], call_type: str
+    ) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=limiter_cache, data=dict(data), call_type=call_type
+        )
+        clock.append(clock[-1] + timedelta(seconds=limiter.window_size + 1))
+        await atomic_check_and_increment_by_n(
+            limiter,
+            descriptors=[
+                {
+                    "key": "api_key",
+                    "value": key.api_key or "",
+                    "rate_limit": {"tokens_per_unit": 1_000, "window_size": limiter.window_size},
+                }
+            ],
+            increments=[{"tokens": 20}],
+        )
+
+    async def rejected_session() -> None:
+        with (
+            _patched_websocket_passthrough_environment(ScriptedUpstreamWebSocket()) as proxy_logging,
+            patch(
+                "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+                side_effect=_websocket_connect_failure("rejected_handshake"),
+            ),
+        ):
+            proxy_logging.pre_call_hook = AsyncMock(side_effect=admit_then_roll_the_window)
+            proxy_logging.post_call_failure_hook = AsyncMock(side_effect=limiter.async_post_call_failure_hook)
+            proxy_logging.arelease_responses_websocket_slot = proxy_logging_obj.arelease_responses_websocket_slot
+            proxy_logging.leave_responses_websocket_reservation_to_close = (
+                proxy_logging_obj.leave_responses_websocket_reservation_to_close
+            )
+            proxy_logging.arelease_refused_responses_websocket_slot = (
+                proxy_logging_obj.arelease_refused_responses_websocket_slot
+            )
+            await websocket_passthrough_request(
+                websocket=_client_websocket(_pending_receive),
+                target="wss://api.openai.com/v1/responses",
+                custom_headers={"Authorization": "Bearer sk-provider"},
+                user_api_key_dict=key,
+                forward_headers=False,
+                endpoint="/openai_passthrough/v1/responses",
+                accept_websocket=False,
+                client_frame_model_gate=RecordingFrameModelGate(),
+                upstream_frame_kind=openai_websocket_frame_kind,
+            )
+            proxy_logging.post_call_failure_hook.assert_awaited_once()
+
+    before_the_socket: Final = asyncio.all_tasks()
+    await asyncio.create_task(rejected_session(), context=contextvars.Context())
+    await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before_the_socket)), timeout=5)
+
+    assert int(limiter.rate_limits.local((key_tokens,))[0] or 0) == 20
 
 
 @pytest.mark.asyncio
@@ -9893,6 +10658,156 @@ async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_i
     assert success_call["logging_obj"].model_call_details["custom_llm_provider"] == "vertex_ai_language_models"
 
 
+def _vertex_live_audio_frame(mime_type: str, byte_count: int) -> str:
+    return json.dumps(
+        {"realtimeInput": {"audio": {"mimeType": mime_type, "data": base64.b64encode(bytes(byte_count)).decode()}}}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _LegacyCallbackRead:
+    response_type: type
+    response: object
+    kwargs: Mapping[str, object]
+    start_time: datetime
+    end_time: datetime
+
+
+class _LegacyResponseCallback(CustomLogger):
+    """A custom callback written against the generic pass-through body, which reads ``response_obj["response"]``"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.reads: tuple[_LegacyCallbackRead, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        try:
+            read: Final = _LegacyCallbackRead(
+                response_type=type(response_obj),
+                response=cast(Mapping[str, object], response_obj)["response"],
+                kwargs=dict(kwargs),
+                start_time=start_time,
+                end_time=end_time,
+            )
+            self.reads = (*self.reads, read)
+        finally:
+            self.logged.set()
+
+
+async def _vertex_live_transcription_session(
+    monkeypatch: pytest.MonkeyPatch, binary_audio_mime_type: str
+) -> _LegacyCallbackRead:
+    model: Final = f"transcribe-live-test-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "litellm_provider": "vertex_ai",
+            "mode": "audio_transcription",
+            "input_cost_per_second": 0.25,
+            "output_cost_per_token": 1e-05,
+        },
+    )
+    callback: Final = _LegacyResponseCallback()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    client_frames: Final = (
+        json.dumps({"setup": {"model": f"projects/p/locations/us-central1/publishers/google/models/{model}"}}),
+        _vertex_live_audio_frame("audio/pcm;rate=16000", 32000),
+        _vertex_live_audio_frame(binary_audio_mime_type, 6000).encode(),
+    )
+    websocket: Final = _client_websocket(
+        AsyncMock(
+            side_effect=[
+                {"type": "websocket.receive", "text": client_frames[0]},
+                {"type": "websocket.receive", "text": client_frames[1]},
+                {"type": "websocket.receive", "bytes": client_frames[2]},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+    )
+    upstream_ws: Final = RecordingUpstreamWebSocket()
+    queued: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: collects the enqueued logging work
+
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
+    ):
+        logging_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: queued.append(async_coroutine)
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+            custom_headers={"Authorization": "Bearer token"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/vertex_ai/live",
+            accept_websocket=False,
+        )
+        assert len(queued) == 1
+        await queued[0]
+        await asyncio.wait_for(callback.logged.wait(), 30)
+
+    assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(client_frames)
+    assert len(callback.reads) == 1
+    return callback.reads[0]
+
+
+def _spend_log_row(read: _LegacyCallbackRead) -> Mapping[str, object]:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    row: Final = get_logging_payload(
+        kwargs=dict(read.kwargs),
+        response_obj={"response": read.response},
+        start_time=read.start_time,
+        end_time=read.end_time,
+    )
+    return {**row, "metadata": json.loads(row["metadata"])}
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_without_usage_bills_forwarded_pcm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm;rate=24000")
+
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    logged: Final = cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])
+    assert logged["response_cost"] == 1.125 * 0.25
+    assert logged["prompt_tokens"] == 0
+    assert logged["completion_tokens"] == 0
+    row: Final = _spend_log_row(read)
+    assert row["spend"] == 1.125 * 0.25
+    assert row["prompt_tokens"] == 0
+    assert row["completion_tokens"] == 0
+    assert row["metadata"]["spend_logs_metadata"] == {
+        "vertex_ai_live_transcription_usage_status": "forwarded_audio_duration",
+        "vertex_ai_live_transcription_forwarded_audio_seconds": 1.125,
+    }
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_with_unmeasurable_audio_is_marked_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm")
+
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    assert not cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])["response_cost"]
+    row: Final = _spend_log_row(read)
+    assert not row["spend"]
+    assert row["metadata"]["spend_logs_metadata"] == {
+        "vertex_ai_live_transcription_usage_status": "unavailable",
+        "vertex_ai_live_transcription_usage_unavailable_reason": "unmeasurable_audio",
+    }
+
+
 def _passthrough_kwargs_for_reservation(
     user_api_key_dict: UserAPIKeyAuth,
     parsed_body: dict | None = None,
@@ -10088,7 +11003,7 @@ async def _drive_streaming_pass_through(upstream_content_type, chunk_delay_secon
             request=mock_request,
             target="http://target-api.com/v1/messages",
             custom_headers={},
-            user_api_key_dict=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(),
             stream=client_asked_for_stream,
         )
         return [chunk async for chunk in response.body_iterator]
@@ -10395,6 +11310,39 @@ def test_builtin_passthrough_pins_model_group_to_the_resolved_model(metadata_slo
     assert kwargs["litellm_params"]["metadata"]["model_group"] == "gemini-2.5-flash"
 
 
+@pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
+def test_a_passthrough_body_cannot_choose_the_least_busy_group_its_call_counts_under(metadata_slot: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-2.5-flash:generateContent",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    kwargs: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={
+            "contents": [],
+            metadata_slot: {"model_info": {"id": "dep-a"}, "deployment_model_name": "another-team-group"},
+        },
+        litellm_call_id="steering-call",
+    )
+    least_busy: Final = LeastBusyLoggingHandler(router_cache=DualCache())
+    deployment_a: Final = {"model_info": {"id": "dep-a"}}
+
+    least_busy.log_pre_api_call(model="gemini-2.5-flash", messages=[], kwargs=kwargs)
+
+    assert (
+        least_busy.get_available_deployments("another-team-group", [deployment_a, {"model_info": {"id": "dep-b"}}])
+        is deployment_a
+    )
+
+
 @pytest.mark.parametrize(
     "handler_name",
     [
@@ -10594,7 +11542,7 @@ async def test_resolve_team_callback_wiring_fails_open_on_operational_error():
     (e.g. team config lookup hitting a dead secret manager) must not raise; the
     request proceeds without dynamic callbacks and the error is logged."""
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
-        _resolve_team_callback_wiring,
+        resolve_team_callback_wiring,
     )
     from litellm.proxy.proxy_server import ProxyConfig
 
@@ -10602,7 +11550,7 @@ async def test_resolve_team_callback_wiring_fails_open_on_operational_error():
         def load_team_config(self, team_id: str) -> dict:
             raise RuntimeError("secret manager unavailable")
 
-    wiring = _resolve_team_callback_wiring(
+    wiring = resolve_team_callback_wiring(
         user_api_key_dict=UserAPIKeyAuth(api_key="test-key", team_id="test-team"),
         proxy_config=RaisingTeamConfig(),
         route_description="pass_through_endpoint",
@@ -10745,6 +11693,42 @@ def test_passthrough_client_cannot_forge_session_id_omission(client_metadata_key
             omit_when_missing=bool(metadata.get(SESSION_ID_OMITTED_METADATA_KEY)),
         )
         == "per-call-random-trace-id"
+    )
+
+
+@pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
+def test_passthrough_client_cannot_forge_an_inherited_session(client_metadata_key: str):
+    """The inherited-session marker is proxy-owned: only a proxy sub-call carries it. A pass-through body that carries
+    it must not put the caller's session on a spend log row that `missing_session_id: omit` leaves empty."""
+    from litellm.constants import SESSION_ID_INHERITED_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _get_session_id_for_spend_log
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.url = httpx.URL("http://0.0.0.0:4000/gemini/v1beta/models/gemini-2.5-flash:generateContent")
+    mock_request.headers = Headers({})
+    mock_request.scope = {}
+
+    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=mock_request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={
+            "litellm_session_id": "caller-session",
+            client_metadata_key: {SESSION_ID_INHERITED_METADATA_KEY: True},
+        },
+        litellm_call_id="lit-10761-call-id",
+    )
+
+    assert (
+        _get_session_id_for_spend_log(
+            kwargs=kwargs,
+            metadata=kwargs["litellm_params"]["metadata"],
+            standard_logging_payload={"trace_id": "per-call-random-trace-id"},
+            omit_when_missing=True,
+        )
+        is None
     )
 
 
@@ -11449,7 +12433,7 @@ def _split_pass_through_body(
 GEMINI_BODY: Final = '{"contents": [{"parts": [{"text": "hi"}]}], "generationConfig": {"temperature": 0}}'
 
 
-PROXY_SET_PARAMS: Final = ("metadata", "proxy_server_request", COMMITTED_BUDGET_SPEND_PARAM)
+PROXY_SET_PARAMS: Final = ("metadata", "proxy_server_request", COMMITTED_BUDGET_SPEND_PARAM, LENS_LOGGING_POLICY_PARAM)
 
 
 def _metadata_of(split: _PassThroughSplit) -> Mapping[str, object]:
@@ -11480,6 +12464,7 @@ PROXY_STAMPED_NAMES: Final = frozenset(
         "_litellm_strip_stream_usage",
         "_litellm_stream_usage_injected",
         "client_side_timeout",
+        "client_side_stream_ttft_timeout",
         "model_file_id_mapping",
     )
 )
@@ -11659,10 +12644,23 @@ def test_passthrough_metadata_carries_key_team_project_tags_and_key_spend_logs_m
     }
 
 
+def _adapter_request(body: bytes, content_type: str = "application/json", call_id: str | None = None) -> Request:
+    headers: Final = [(b"content-type", content_type.encode())]
+    if call_id is not None:
+        headers.append((b"x-litellm-call-id", call_id.encode()))
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    scope: Final = {"type": "http", "method": "POST", "path": "/adapter", "headers": headers, "query_string": b""}
+    return Request(scope, receive)
+
+
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_error_for_an_unknown_model(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A bare HTTPException carries no type or param, so the tail used to ship the
     literal string "None" in both fields."""
     proxy_logging = MagicMock()
@@ -11678,9 +12676,8 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
     with pytest.raises(ProxyException) as raised:
@@ -11694,10 +12691,80 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
     assert (raised.value.type, raised.value.param, raised.value.code) == ("invalid_request_error", None, "400")
 
 
+_BUSY_GUARDRAIL: Final = HTTPException(
+    status_code=429,
+    detail="busy, retry later",
+    headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
+)
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+    proxy_logging.post_call_failure_hook = AsyncMock()
+
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+
+    request: Final = MagicMock(spec=Request)
+    request.body = AsyncMock(
+        return_value=json.dumps({"model": "claude-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=request,
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+        )
+
+    assert raised.value.code == "429"
+    assert raised.value.headers["Retry-After"] == "3"
+    assert raised.value.headers["x-litellm-call-id"] != "raised"
+    assert "raised" not in raised.value.headers.values()
+    assert "Authorization" not in raised.value.headers
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_keeps_a_guardrails_retry_after_under_the_proxys_headers() -> None:
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        with pytest.raises(ProxyException) as raised:
+            await pass_through_request(
+                request=mock_request,
+                target="http://test.com",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+                custom_body={"model": "gpt-5.4-mini"},
+            )
+
+    assert raised.value.code == "429"
+    assert raised.value.headers["Retry-After"] == "3"
+    assert raised.value.headers["x-litellm-call-id"] != "raised"
+    assert "raised" not in raised.value.headers.values()
+    assert "Authorization" not in raised.value.headers
+
+
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_the_spend_log_error(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     raw_model: Final = "opus-4.6 Please summarize my medical records\nPatient has diabetes"
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
@@ -11712,9 +12779,8 @@ async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": raw_model, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": raw_model, "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
     with pytest.raises(ProxyException) as raised:
@@ -11738,7 +12804,7 @@ async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_
 async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers_litellm_call_id(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-):
+) -> None:
     call_id = "lit7836-pass-through-call-id"
     proxy_logging = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
@@ -11753,10 +12819,9 @@ async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request = MagicMock(spec=Request)
-    request.headers = Headers({"x-litellm-call-id": call_id})
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+        call_id=call_id,
     )
 
     with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), pytest.raises(ProxyException) as raised:
@@ -11809,6 +12874,50 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
+@pytest.mark.parametrize(
+    "content_type, general_settings, expected_body_read, expected_seen",
+    [
+        ("Multipart/Form-Data; boundary=x", {}, {}, {"model": None}),
+        ("application/x-protobuf", {}, {}, {"model": None}),
+        (
+            "application/x-protobuf",
+            {"parse_request_body_like_route": False},
+            {},
+            {"model": "protected", "api_base": "http://elsewhere"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read(
+    content_type: str,
+    general_settings: dict[str, object],
+    expected_body_read: dict[str, object],
+    expected_seen: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+
+    request: Final = _adapter_request(b"{'model': 'protected', 'api_base': 'http://elsewhere'}", content_type)
+    assert await read_request_body(request) == expected_body_read
+
+    with pytest.raises(ProxyException):
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=request,
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    seen: Final = add_litellm_data.call_args.kwargs["data"]
+    assert {key: seen.get(key) for key in expected_seen} == expected_seen
 
 
 def test_passthrough_attributes_a_cli_session_to_its_alias_not_the_login_token():
@@ -13352,6 +14461,32 @@ def test_init_kwargs_client_metadata_cannot_mark_a_pass_through_call_as_a_silent
     assert result["litellm_params"]["metadata"]["client_key"] == "kept"
 
 
+@pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
+def test_init_kwargs_client_metadata_cannot_set_the_routing_decision_of_a_pass_through_call(
+    client_metadata_key: str, mock_user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    result: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=Request({"type": "http", "method": "POST", "path": "/test", "headers": [], "query_string": b""}),
+        user_api_key_dict=mock_user_api_key_dict,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url="https://test.com", request_body={}),
+        litellm_call_id="test-call-id",
+        logging_obj=LiteLLMLoggingObj(
+            model="test-model",
+            messages=[],
+            stream=False,
+            call_type="test-call-type",
+            start_time=datetime(2026, 1, 15, 12, 0, 0),
+            litellm_call_id="test-call-id",
+            function_id="test-function-id",
+        ),
+        _parsed_body={client_metadata_key: {"routing_decision": {"tier": "CALLER"}, "client_key": "kept"}},
+    )
+
+    metadata: Final = result["litellm_params"]["metadata"]
+    assert "routing_decision" not in metadata
+    assert metadata["client_key"] == "kept"
+
+
 @pytest.mark.asyncio
 async def test_direct_passthrough_keeps_mapped_baggage_tags_outside_upstream_body():
     from litellm.proxy.common_utils.http_parsing_utils import read_request_body
@@ -13798,9 +14933,9 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}'
+    request: Final = _request_with_body(
+        "application/json",
+        b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}',
     )
 
     with pytest.raises(ProxyException):
@@ -13841,17 +14976,21 @@ _ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES: Final = repr(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body",
-    [_ADAPTER_BODY_WITH_S3_IMAGE, _ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES],
+    "body, general_settings",
+    [
+        (_ADAPTER_BODY_WITH_S3_IMAGE, {}),
+        (_ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES, {"parse_request_body_like_route": False}),
+    ],
     ids=["json", "python_literal_with_tuples"],
 )
 async def test_chat_completion_pass_through_endpoint_refuses_an_s3_image_in_an_unlisted_bucket(
     monkeypatch: pytest.MonkeyPatch,
     body: bytes,
+    general_settings: dict[str, object],
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(return_value=body)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    request: Final = _request_with_body("application/json", body)
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(
@@ -13894,8 +15033,7 @@ async def test_chat_completion_pass_through_endpoint_rejects_a_body_that_is_not_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(return_value=b'["not", "an", "object"]')
+    request: Final = _request_with_body("application/json", b'["not", "an", "object"]')
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(
@@ -13946,3 +15084,168 @@ async def test_parse_request_data_by_content_type_reads_json_sent_as_multipart(
     request: Final = _request_with_body("multipart/form-data; boundary=x", body)
 
     assert await _parse_request_data_by_content_type(request) == expected
+
+
+_LANGFUSE_HOST_ADDRESSES: Final = MappingProxyType(
+    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5"}
+)
+
+
+_GET: Final = MappingProxyType({"method": "GET"})
+
+
+_POST: Final = MappingProxyType({"method": "POST", "json": {"q": 1}})
+
+
+_STREAM: Final = MappingProxyType({"method": "POST", "json": {"q": 1, "stream": True}})
+
+
+_FILES: Final = MappingProxyType({"method": "POST", "files": {"file": ("t.txt", b"trace")}})
+
+
+def _from_start(status: int, location: str) -> Mapping[str, tuple[int, str]]:
+    return {"a.test/api/public/start": (status, location)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "dynamic_host", "settings", "hops", "status", "hosts"),
+    [
+        (_GET, True, {}, _from_start(302, "http://10.0.0.5/x"), 400, ["a.test"]),
+        (_POST, True, {}, _from_start(307, "http://lan.test/x"), 400, ["a.test"]),
+        (_POST, True, {}, _from_start(308, "http://[::1]/x"), 400, ["a.test"]),
+        (
+            _POST,
+            True,
+            {},
+            {**_from_start(302, "http://b.test/hop"), "b.test/hop": (302, "http://lan.test/x")},
+            400,
+            ["a.test", "b.test"],
+        ),
+        (_POST, True, {}, _from_start(302, "https://missing.test/x"), 500, ["a.test"]),
+        (_POST, True, {}, _from_start(303, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_POST, True, {}, _from_start(307, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_GET, True, {}, _from_start(301, "https://a.test/api/public/final"), 200, ["a.test", "a.test"]),
+        (_STREAM, True, {}, _from_start(302, "http://lan.test/x"), 400, ["a.test"]),
+        (_STREAM, True, {}, _from_start(302, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_FILES, True, {}, _from_start(307, "http://lan.test/x"), 400, ["a.test"]),
+        (_FILES, True, {}, _from_start(307, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (
+            _POST,
+            True,
+            {"user_url_allowed_hosts": ["lan.test"]},
+            _from_start(307, "http://lan.test/x"),
+            200,
+            ["a.test", "lan.test"],
+        ),
+        (
+            _POST,
+            True,
+            {"user_url_validation": False},
+            _from_start(302, "http://lan.test/x"),
+            200,
+            ["a.test", "lan.test"],
+        ),
+        (_POST, False, {}, _from_start(302, "http://lan.test/x"), 200, ["a.test", "lan.test"]),
+        (_POST, True, {}, _from_start(304, ""), 304, ["a.test"]),
+        (_POST, True, {}, _from_start(302, ""), 302, ["a.test"]),
+        (_POST, True, {}, _from_start(300, "/api/public/final"), 300, ["a.test"]),
+    ],
+    ids=[
+        "get-ipv4-literal",
+        "post-private-hostname",
+        "post-ipv6-loopback",
+        "later-hop",
+        "name-does-not-resolve",
+        "same-origin-303",
+        "same-origin-307",
+        "http-to-https",
+        "streaming-private",
+        "streaming-same-origin",
+        "multipart-private",
+        "multipart-same-origin",
+        "allowlisted-internal-target",
+        "validation-off",
+        "env-host",
+        "not-modified",
+        "redirect-without-location",
+        "multiple-choices",
+    ],
+)
+@pytest.mark.parametrize("metadata_source", ["key", "team"])
+async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
+    tmp_path: Path,
+    metadata_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request_kwargs: Mapping[str, object],
+    dynamic_host: bool,
+    settings: Mapping[str, object],
+    hops: Mapping[str, tuple[int, str]],
+    status: int,
+    hosts: Sequence[str],
+) -> None:
+    import socket
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import ProxyLogging, app, hash_token, user_api_key_cache
+
+    def resolve(host: str, port: int, *, proto: int) -> Sequence[tuple[int, int, int, str, tuple[str, int]]]:
+        if host == "missing.test":
+            raise socket.gaierror("Name or service not known")
+        address: Final = _LANGFUSE_HOST_ADDRESSES.get(host, host)
+        family: Final = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, proto, "", (address, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(litellm, "ssl_verify", True)
+    for name, value in settings.items():
+        monkeypatch.setattr(litellm, name, value, raising=False)
+    for name, value in {
+        "LANGFUSE_HOST": "http://a.test",
+        "LANGFUSE_PUBLIC_KEY": "pk",
+        "LANGFUSE_SECRET_KEY": "sk",
+    }.items():
+        monkeypatch.setenv(name, value)
+    await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[], master_key=MASTER_KEY
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=user_api_key_cache))
+    proxy_server.proxy_logging_obj._init_litellm_callbacks()
+    key: Final = f"virtual-key-stub-{uuid.uuid4().hex}"
+    callback_vars: Final = {"langfuse_public_key": "pk", "langfuse_secret_key": "sk", "langfuse_host": "http://a.test"}
+    callback: Final = {"callback_name": "langfuse", "callback_type": "success", "callback_vars": callback_vars}
+    user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(
+            token=hash_token(key),
+            metadata={
+                "allowed_passthrough_routes": ["/langfuse"],
+                **({"logging": [callback]} if dynamic_host and metadata_source == "key" else {}),
+            },
+            team_metadata={"logging": [callback]} if dynamic_host and metadata_source == "team" else {},
+        ),
+    )
+    upstream_requests: Final[list[httpx.Request]] = []  # mutable-ok: records what the fake upstream received
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        upstream_requests.append(request)
+        hop_status, location = hops.get(f"{request.headers['host']}{request.url.path}", (200, ""))
+        return httpx.Response(hop_status, headers={"Location": location} if location else {}, request=request)
+
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    fake_client.follow_redirects = True
+    basic_auth: Final = base64.b64encode(f"pk:{key}".encode()).decode("ascii")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+            response: Final = await client.request(
+                url="/langfuse/api/public/start", headers={"Authorization": f"Basic {basic_auth}"}, **request_kwargs
+            )
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+    assert response.status_code == status
+    assert [request.headers["host"] for request in upstream_requests] == hosts
+    assert all(r.content == upstream_requests[0].content for r in upstream_requests if r.method == "POST")

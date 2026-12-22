@@ -538,8 +538,12 @@ class RoutingStatsLogger(CustomLogger):
 
 
 def record_handoff(
-    store: RoutingStatsStore, target: Deployment, identifier: str, start: float,
-    end: float | None = None, succeeded: bool = False,
+    store: RoutingStatsStore,
+    target: Deployment,
+    identifier: str,
+    start: float,
+    end: float | None = None,
+    succeeded: bool = False,
 ) -> None:
     if not target.channel:
         return
@@ -550,7 +554,8 @@ def record_handoff(
         "api_base": _sanitize_api_base(target.api_base),
     }
     RoutingStatsLogger.schedule(
-        store.record_start(metadata, identifier) if end is None
+        store.record_start(metadata, identifier)
+        if end is None
         else store.record_terminal(metadata, identifier, succeeded, start, end)
     )
 

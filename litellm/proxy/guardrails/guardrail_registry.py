@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import inspect
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, GUARDRAIL_ROTATION_ATTEMPTS
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, subscript
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -75,6 +77,54 @@ from .guardrail_initializers import (
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
+
+
+class CustomGuardrailPathError(Exception):
+    """Deliberately not a ValueError or TypeError: a config-file guardrail path that names an instance instead of a
+    class must stop startup instead of being skipped by init_guardrails_v2."""
+
+
+def _class_path(instance_path: str, cls: type) -> str:
+    entry_module: Final = instance_path.rsplit(".", 1)[0]
+    module: Final = entry_module if entry_module.endswith(f"/{cls.__module__}") else cls.__module__
+    return f"{module}.{cls.__name__}"
+
+
+def _constructor_note(cls: type) -> str:
+    try:
+        inspect.signature(cls).bind_partial(guardrail_name="", event_hook=None, default_on=False)
+    except TypeError:
+        return (
+            f" {cls.__name__}.__init__ does not accept them, so give it **kwargs and pass those to "
+            "super().__init__, or the proxy will skip the guardrail."
+        )
+    return ""
+
+
+def _guardrail_path_error(
+    guardrail_name: str, guardrail_path: str, resolved: object
+) -> CustomGuardrailPathError | None:
+    if callable(resolved):
+        return None
+    if isinstance(resolved, CustomGuardrail):
+        return CustomGuardrailPathError(
+            f"Guardrail '{guardrail_name}' sets guardrail: {guardrail_path}, which is a {type(resolved).__name__} "
+            "instance, but the proxy builds each guardrail itself and needs the class. Point it at the class, e.g. "
+            f"`guardrail: {_class_path(guardrail_path, type(resolved))}`. The proxy calls it with guardrail_name, "
+            "event_hook, default_on, and this guardrail's other litellm_params as keyword arguments, so set any "
+            f"constructor arguments under litellm_params.{_constructor_note(type(resolved))}"
+        )
+    if isinstance(resolved, CustomLogger):
+        return CustomGuardrailPathError(
+            f"Guardrail '{guardrail_name}' sets guardrail: {guardrail_path}, which is a {type(resolved).__name__} "
+            "instance. It is a CustomLogger but not a CustomGuardrail, so it does not work as a guardrail. "
+            f"To run it on every request, list `{guardrail_path}` under litellm_settings.callbacks instead. "
+            "To run it as a guardrail, subclass CustomGuardrail and point guardrail: at that class."
+        )
+    return CustomGuardrailPathError(
+        f"Guardrail '{guardrail_name}' sets guardrail: {guardrail_path}, which is a {type(resolved).__name__} "
+        "value, but the proxy builds each guardrail itself and needs a CustomGuardrail class."
+    )
 
 
 class _GuardrailRowLike(Protocol):
@@ -193,8 +243,29 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
     fields: Final = dict(row)
     stored_params: Final = _as_json_object(fields.get("litellm_params"))
     if stored_params is None:
-        return Guardrail(**fields)
-    return Guardrail(**{**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)})
+        return Guardrail(**fields)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+    decrypted: Final = {**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)}
+    return Guardrail(**decrypted)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+
+
+def _team_guardrails_resolve_env_references() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_resolve_os_environ") is True
+
+
+def _team_scope(team_id: object) -> str | None:
+    if not team_id:
+        return None
+    from litellm.proxy.proxy_server import general_settings_view
+
+    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+    return None if applies_to_all_teams else str(team_id)
+
+
+def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
+    callback.team_id = _team_scope(team_id)  # rebind-ok: records the team on the guardrail being loaded
+    callback.team_submitted = bool(team_id)  # rebind-ok: records the team on the guardrail being loaded
 
 
 async def _rotate_guardrail_row(
@@ -227,7 +298,9 @@ async def _rotate_guardrail_row(
     return await _rotate_guardrail_row(prisma_client, latest_row, encryption_key, attempts_left - 1)
 
 
-guardrail_initializer_registry: Final = {
+guardrail_initializer_registry: Final[
+    dict[str, Callable[..., CustomGuardrail | Sequence[CustomGuardrail] | None] | None]
+] = {
     SupportedGuardrailIntegrations.BEDROCK.value: initialize_bedrock,
     SupportedGuardrailIntegrations.LAKERA.value: initialize_lakera,
     SupportedGuardrailIntegrations.LAKERA_V2.value: initialize_lakera_v2,
@@ -252,7 +325,7 @@ guardrail_class_registry: Final[dict[str, type[CustomGuardrail]]] = {
 }
 
 
-def get_guardrail_initializer_from_hooks():
+def get_guardrail_initializer_from_hooks() -> dict[str, Callable[..., CustomGuardrail] | None]:
     """
     Get guardrail initializers by discovering them from the guardrail_hooks directory structure.
 
@@ -262,7 +335,7 @@ def get_guardrail_initializer_from_hooks():
     Returns:
         Dict[str, Callable]: A dictionary mapping guardrail types to their initializer functions
     """
-    discovered_initializers: Final = {}
+    discovered_initializers: Final[dict[str, Callable[..., CustomGuardrail] | None]] = {}
 
     try:
         # Get the path to the guardrail_hooks directory
@@ -330,7 +403,7 @@ def get_guardrail_initializer_from_hooks():
     return discovered_initializers
 
 
-def get_guardrail_class_from_hooks():
+def get_guardrail_class_from_hooks() -> dict[str, type[CustomGuardrail]]:
     """
     Get guardrail classes by discovering them from the guardrail_hooks directory structure.
     """
@@ -343,7 +416,7 @@ def get_guardrail_class_from_hooks():
     Returns:
         Dict[str, Callable]: A dictionary mapping guardrail types to their initializer functions
     """
-    discovered_classes: Final = {}
+    discovered_classes: Final[dict[str, type[CustomGuardrail]]] = {}
 
     try:
         # Get the path to the guardrail_hooks directory
@@ -614,6 +687,26 @@ def _logging_only_scope_error(
     return None
 
 
+def _tool_descriptions_scope_error(
+    custom_guardrail_callback: CustomGuardrail, guardrail_name: str, litellm_params: LitellmParams
+) -> str | None:
+    if litellm_params.scan_tool_descriptions_as_text is not True:
+        return None
+    hooks: Final = configured_event_hooks(litellm_params.mode)
+    scans_logged_request: Final = (
+        GuardrailEventHooks.logging_only.value in hooks
+        and litellm_params.logging_only_scope != "output"
+        and custom_guardrail_callback.supports_logging_only_scope()
+    )
+    if GuardrailEventHooks.pre_call.value in hooks or scans_logged_request:
+        return None
+    return (
+        f"Guardrail {guardrail_name}: scan_tool_descriptions_as_text is set, but mode has neither pre_call nor a "
+        "logging_only hook that scans the request, so tool descriptions would never be scanned. Add pre_call to "
+        "mode or remove scan_tool_descriptions_as_text."
+    )
+
+
 def _logging_only_continue_error(guardrail_name: str, litellm_params: LitellmParams) -> str | None:
     if litellm_params.logging_only_continue_on_input_failure is True and (
         GuardrailEventHooks.logging_only.value not in configured_event_hooks(litellm_params.mode)
@@ -637,8 +730,11 @@ def _configure_callback_scoping(
         custom_guardrail_callback, guardrail_name, litellm_params
     )
     logging_only_continue_error: Final = _logging_only_continue_error(guardrail_name, litellm_params)
+    tool_descriptions_scope_error: Final = _tool_descriptions_scope_error(
+        custom_guardrail_callback, guardrail_name, litellm_params
+    )
     if reject_invalid_logging_only_scope:
-        for error in (logging_only_scope_error, logging_only_continue_error):
+        for error in (logging_only_scope_error, logging_only_continue_error, tool_descriptions_scope_error):
             if error is not None:
                 raise ValueError(error)
     if logging_only_scope_error is not None:
@@ -650,6 +746,11 @@ def _configure_callback_scoping(
         verbose_proxy_logger.error(
             "%s Ignoring logging_only_continue_on_input_failure; the guardrail keeps its configured mode.",
             logging_only_continue_error.replace("\r", "").replace("\n", ""),
+        )
+    if tool_descriptions_scope_error is not None:
+        verbose_proxy_logger.error(
+            "%s Ignoring scan_tool_descriptions_as_text; the guardrail keeps its configured mode.",
+            tool_descriptions_scope_error.replace("\r", "").replace("\n", ""),
         )
     logging_only_scope: Final = None if logging_only_scope_error is not None else litellm_params.logging_only_scope
     custom_guardrail_callback.logging_only_scope = logging_only_scope
@@ -665,10 +766,12 @@ def _configure_callback_scoping(
         "skip_system_message_in_guardrail",
         "skip_tool_message_in_guardrail",
         "scan_only_tool_results",
-        "scan_tool_descriptions_as_text",
         "scan_tool_calls_as_text",
     ):
         setattr(custom_guardrail_callback, scoping_param, getattr(litellm_params, scoping_param, None))
+    custom_guardrail_callback.scan_tool_descriptions_as_text = (  # rebind-ok: callback configuration set at init
+        None if tool_descriptions_scope_error is not None else litellm_params.scan_tool_descriptions_as_text
+    )
     if (
         litellm_params.scan_tool_descriptions_as_text is True
         and not custom_guardrail_callback.supports_scan_tool_descriptions_as_text()
@@ -829,8 +932,10 @@ class InMemoryGuardrailHandler:
             )
             litellm_params.category_thresholds = lakera_category_thresholds
 
-        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
-        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
+        team_id: Final = guardrail.get("team_id") if source == "db" else None
+        if not team_id or _team_guardrails_resolve_env_references():
+            litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
+            litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
 
         guardrail_type: Final = litellm_params.guardrail
 
@@ -846,6 +951,7 @@ class InMemoryGuardrailHandler:
         )
         try:
             for custom_guardrail_callback in created_callbacks:
+                _apply_team_origin(custom_guardrail_callback, team_id)
                 _configure_callback_scoping(
                     custom_guardrail_callback,
                     guardrail["guardrail_name"],
@@ -862,6 +968,7 @@ class InMemoryGuardrailHandler:
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
+            team_id=team_id,
         )
 
         # store references to the guardrail in memory
@@ -928,6 +1035,7 @@ class InMemoryGuardrailHandler:
             for error in (
                 _logging_only_scope_error(custom_guardrail_callback, guardrail_name, litellm_params),
                 _logging_only_continue_error(guardrail_name, litellm_params),
+                _tool_descriptions_scope_error(custom_guardrail_callback, guardrail_name, litellm_params),
             ):
                 if error is not None:
                     raise ValueError(error)
@@ -955,6 +1063,9 @@ class InMemoryGuardrailHandler:
         _guardrail_class: Final[Callable[..., CustomGuardrail]] = get_instance_fn(
             guardrail_type, config_file_path=config_file_path
         )
+        path_error: Final = _guardrail_path_error(guardrail["guardrail_name"], guardrail_type, _guardrail_class)
+        if path_error is not None:
+            raise path_error
 
         mode: Final = litellm_params.mode
         if mode is None:
@@ -1092,6 +1203,8 @@ class InMemoryGuardrailHandler:
     def _normalize_litellm_params_for_comparison(
         params: LitellmParams | Mapping[str, object] | None,
         guardrail_name: str,
+        *,
+        resolve_references: bool = True,
     ) -> Mapping[str, object] | None:
         """
         Render litellm_params to a canonical dict so an in-memory LitellmParams and
@@ -1108,9 +1221,10 @@ class InMemoryGuardrailHandler:
             return params.model_dump()
         if isinstance(params, dict):
             try:
-                return _with_resolved_secret_references(
-                    parse_tolerant_litellm_params(with_tolerated_stream_scope(params), guardrail_name).model_dump()
-                )
+                normalized: Final = parse_tolerant_litellm_params(
+                    with_tolerated_stream_scope(params), guardrail_name
+                ).model_dump()
+                return _with_resolved_secret_references(normalized) if resolve_references else normalized
             except ValidationError as e:
                 verbose_proxy_logger.warning(
                     "Could not normalize guardrail litellm_params for comparison; treating the guardrail as changed. Error: %s",
@@ -1137,7 +1251,9 @@ class InMemoryGuardrailHandler:
             existing.get("litellm_params"), existing.get("guardrail_name", "Unknown")
         )
         new_dict: Final = self._normalize_litellm_params_for_comparison(
-            new_guardrail.get("litellm_params"), new_guardrail.get("guardrail_name", "Unknown")
+            new_guardrail.get("litellm_params"),
+            new_guardrail.get("guardrail_name", "Unknown"),
+            resolve_references=not new_guardrail.get("team_id") or _team_guardrails_resolve_env_references(),
         )
 
         # Compare and identify specific differences
@@ -1238,7 +1354,7 @@ class InMemoryGuardrailHandler:
         ):
             return existing
         return Guardrail(
-            **{
+            **{  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
                 **guardrail,
                 "litellm_params": {
                     key: loaded_params.get(key) if contains_encrypted_marker(value) else value
@@ -1284,6 +1400,8 @@ class InMemoryGuardrailHandler:
         # source marker reflects that even if it was previously set differently
         # (e.g. a config entry whose UUID later collided with a DB row).
         self._sources[guardrail_id] = "db"
+        for tracked_callback in self._tracked_callbacks(guardrail_id):
+            _apply_team_origin(tracked_callback, synced.get("team_id"))
         return self.IN_MEMORY_GUARDRAILS.get(guardrail_id)
 
 
