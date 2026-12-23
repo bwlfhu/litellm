@@ -1,6 +1,6 @@
 # LiteLLM 旁路失败诊断工具
 
-本文说明宿主机上的被动 HTTP 诊断工具。该工具独立于 LiteLLM 部署，不是 LiteLLM 内置功能，源码和运维脚本位于部署仓库的 `diagnostics/passive-tap`，安装后运行于 `/opt/litellm-passive-tap`，由 `litellm-passive-tap.service` 管理。
+宿主机上的被动 HTTP 诊断工具独立于 LiteLLM 部署，安装在 `/opt/litellm-passive-tap`，由 `litellm-passive-tap.service` 管理。
 
 ## 设计目标
 
@@ -120,7 +120,7 @@ sudo cat /sys/fs/cgroup/system.slice/litellm-passive-tap.service/memory.events
 
 `pcap_dropped` 或 `tcp_gap` 增长表示采集覆盖不完整。`midstream_synchronizations` 表示在既有连接上同步的次数。`pending_budget_exhausted` 表示待处理正文预算不足，会影响请求完整性。`sse_event_oversize`、`http_parse_error`、`unsupported_response_encoding` 和响应提前结束计数也应作为样本完整性限制处理。计数跨 arm 累积，判断新窗口时应比较前后增量。判断磁盘 IO 时看进程 `read_bytes`/`write_bytes` 或 cgroup `io.stat`，`/proc/PID/io` 中的 `rchar`/`wchar` 也会统计 socket 通信。
 
-部署、升级和隔离网络测试脚本位于运维目录 `diagnostics/passive-tap`。升级时先运行 `off`，再安装版本并重启诊断服务。离线解析测试命令为 `python3 -B -m unittest -v test_core.py`；libpcap 隔离测试命令为 `sudo python3 -B integration_test.py`。隔离测试不访问真实模型。
+升级诊断工具前先运行 `off`，再安装版本并重启诊断服务。代理升级不需要重装诊断工具。
 
 ## 上游 TLS 参数观察
 
@@ -170,4 +170,4 @@ sudo systemctl show litellm-upstream-observer \
 
 该模式依赖宿主机 BCC、内核 uprobe 权限和运行中 Python 所用的 OpenSSL 符号，仅支持这些进程经 OpenSSL 发送的 HTTP/1 请求及 Content-Length 请求正文。HTTP/2、其他 TLS 库、其他进程、请求分块编码、事件丢失或响应超过前缀上限都会降低覆盖率。`lost_events` 增长时会清除待配对请求，避免错误关联；不能把未捕获解释为业务没有失败。
 
-相关源码为运维目录的 `upstream.py`、`upstream_cli.py`。解析测试为 `python3 -B -m unittest -v test_upstream.py`，TLS 隔离测试为 `sudo python3 -B integration_upstream.py`。隔离测试只访问本机临时 TLS 服务，验证大请求参数、响应配对和正文不导出，不调用模型供应商。
+上游观察工具的运行文件是 `/opt/litellm-passive-tap/upstream.py` 和 `/opt/litellm-passive-tap/upstream_cli.py`。

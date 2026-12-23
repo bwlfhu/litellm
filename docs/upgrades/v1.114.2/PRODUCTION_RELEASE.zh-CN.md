@@ -1,37 +1,33 @@
-# LiteLLM v1.114.2 生产发布记录
+# LiteLLM v1.114.2 生产验收与回退
 
-2026 年 12 月 22 日 UTC 16:50:35 至 16:53:27，本机 K3s 的 `litellm` 从 Helm revision `70` 升至 `71`。北京时间为 12 月 23 日 00:50:35 至 00:53:27。实际发布前的 revision `70` 比此前记录的 `69` 多了 Pod 的 TCP 拥塞控制设置，本次保留该设置。
+镜像、提交和配置见[生产基线](../../../CURRENT_BASELINE.md)。以下时间均为北京时间。2026 年 12 月 23 日 00:53:27 完成发布，08:21 完成清理后复查。观察期未满 24 小时。
 
-## 代码与配置
+## 发布验证
 
-分支 `litellm_upgrade_v11142` 合入官方 `v1.114.2`，对应 `262abf4f94f480c68fa062ce63c3765d0ed68903`。运行时代码为 `56dc8f2663c46b8fae2541c5e873d8d5a24a77c6`。上游 amd64 镜像摘要为 `sha256:485aeebdc9bf05f88d8c1d813cc2d67c5f61865647d7f65e3bc6dbcc0ce13636`。
+运行镜像基于官方 amd64 镜像 `sha256:485aeebdc9bf05f88d8c1d813cc2d67c5f61865647d7f65e3bc6dbcc0ce13636` 构建。`make check BASE_REF=v1.114.2` 和 3,323 项相关测试通过。隔离环境对三个受影响的模型组分别测试新旧版本，直连和代理共 60 次请求，覆盖流式、工具往返及第三轮，关闭思考时均未收到思考块。
 
-生产镜像为 `registry.allcam.org/litellm/litellm:v1.114.2-custom.56dc8f2663c@sha256:4482265d92134fabe855da9c20c19618426fab06874d210c5764c80a1091362a`。26 个定制 Python 文件保留路由统计、转发质量、Responses 协作与部署绑定、上下文声明及断连预算处理。移除特定上游把 `thinking.type=disabled` 改成 `adaptive` 并追加 effort 的补丁。
+## 线上验收
 
-沿用 `litellm-helm 1.91.1`、四副本、原数据库、Redis、模型和路由配置。固定 `general_settings.use_spend_logs_ledger=true` 和 `LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS=true`。保持 `DISABLE_SCHEMA_UPDATE=true`、`migrationJob.enabled=false` 和 `LITELLM_FORWARDING_WORKERS=4`。服务端预演通过，发布后 Helm 实际值与候选文件相同。
+四个代理 Pod 均就绪且零重启，逐 Pod 核对版本和 26 个定制文件的 SHA-256 全部一致。外部健康检查和管理页面返回 200。浏览器登录后 Logs 可见，日志查询返回 200，无页面异常。模型、路由统计和模型异常状态接口均可读。
 
-## 数据迁移
+Chat、Messages、Responses 的普通与流式请求，以及一次工具调用和结果回传，共八次实测全部成功。三类流式响应均有正文和协议结束帧。Messages 指定受影响的部署并关闭思考，没有收到思考块。按调用 ID 核对，每次均只有一条成功消费记录，费用与 token 数为正，账本已应用。
 
-两份 PostgreSQL 全量备份均校验 SHA-256、列出归档目录并在隔离库完整恢复。第二份包含首次备份期间变更的 10 条部署参数。最终镜像在该副本上连续执行两次 `python -m litellm.runtime.migrations.run`，迁移记录与校验和一致，549397 条消费记录的总金额及 token 数不变。旧版在另一份已迁移副本上完成普通和流式 Messages 请求。
+01:00 至 08:00 的 42 个十分钟窗口中，转发质量 v2 的请求和尝试窗口全部完整，数量闭合，v1 完整性标记一致。7,741 个外部终态中，5,516 次成功，149 次失败，2,076 次排除。失败中有 112 次路由限流，其中 100 次来自 Opus。排除项包括 1,922 次客户端取消和 154 次预算拒绝。
 
-生产独立 Job 使用 `USE_V2_MIGRATION_RESOLVER=true` 和 `USE_PRISMA_DB_PUSH=false`。`v11142-schema-upgrade-20261222` 完成 13 项迁移后，在并发创建 `LiteLLM_SpendLogDelivery_retry_due_idx` 时等待四个已持续六天以上的只读快照。取消旧查询后，四个会话停在 `BgWorkerShutdown`。取消本次并发建索引语句后，首个 Job 标记失败。未重启数据库，未改写迁移记录。
+按请求开始时间查询同一时段的消费表，5,622 条成功记录的调用 ID 均唯一，每条均有已应用的账本记录。消费表与[转发质量](../../diagnostics/forwarding-quality.zh-CN.md)的统计范围、入窗时间和成功条件不同，不能按总数直接对账。
 
-在隔离库试验后，生产限制锁等待 200 毫秒、单条语句 1500 毫秒，关闭该会话的并行维护。用 `REINDEX` 修复未完成的索引，再按隔离库定义分别建立 `batch_idx` 和 `fresh_due_idx`。普通建索引期间会短暂阻塞该表写入，本次三条索引语句分别耗时约 1092、677 和 1433 毫秒。锁不可用时退出重试。两库该表索引定义逐项相同。
+## 数据库与已知限制
 
-`v11142-schema-verify-20261222` 使用相同镜像和入口复查成功，所有索引就绪。生产迁移从 265 项增至 278 项，失败迁移和无效索引均为零。365 个密钥、81 个模型及部署配置、4 个团队的指纹与最新恢复副本一致。消费日志持续新增。
+两份全量备份均已校验并在隔离库完整恢复，重复迁移结果一致。生产使用 `USE_V2_MIGRATION_RESOLVER=true` 和 `USE_PRISMA_DB_PUSH=false` 执行 `python -m litellm.runtime.migrations.run`。迁移校验和与恢复副本一致，无失败迁移、无效索引或待授予的锁。原有密钥、模型部署配置和团队指纹均已核对。
 
-## 验收与限制
+四个升级前已存在的只读会话仍停在 `BgWorkerShutdown`。它们曾阻塞并发建索引，相关索引已修复并经独立 Job 复核。下次建索引前检查 `pg_stat_activity` 和 `pg_locks`，另行安排数据库维护，不为清理会话重启生产库。
 
-`make check BASE_REF=v1.114.2` 通过，相关单测和 CI 覆盖检查共 3323 项通过。隔离代理旧版和新版各有两个服务进程。三个受影响模型组每版分别验证 15 次直连和 15 次代理请求，包含流式、工具往返和第三轮，60 次全部成功且未返回思考块。最新恢复副本另有六次普通和流式验证通过。
+`claude-opus-5-5` 最后一笔成功记录始于 12 月 22 日 18:25:38，早于发布超过六小时。复测仍返回 `RouterRateLimitError` 429，该笔未扣费。不能据此认定通道已经恢复。
 
-新旧版均能完成三个回合的完整历史重发。所测 Responses 上游使用 `previous_response_id` 续接时，两版第二轮均为 400。隔离环境的 Opus 普通及流式请求两版均遇到 429，普通请求报告通道冷却。上述场景未取得成功证据，不算通过。
+隔离对照中，所测 Responses 上游在新旧两版均能完成三轮完整历史重发。使用 `previous_response_id` 续接时两版第二轮均返回 400，该路径未通过验证。
 
-滚动策略为 `maxUnavailable=0`、`maxSurge=1`，21 次采样最少四个副本可用。逐 Pod 校验镜像摘要、版本、26 个运行文件、健康、模型、路由统计、转发质量 v1 和 v2 的权限、历史窗口和重复读取。四个新副本均 Ready 且零重启。浏览器登录后台后 Logs 可见，日志接口返回 200，无页面异常。
+## 回退
 
-生产 Chat、Messages、Responses 各发普通与流式请求，六次均返回 200。Messages 使用受影响的兼容通道。按调用 ID 核对消费表，每个请求只有一条成功记录，金额与 token 数均为正。
+回退镜像为 `registry.allcam.org/litellm/litellm:v1.112.3-custom.b6d721effe2@sha256:179f009dbc62d7b3dee67e334b35a1de728c4271ac5c0f4acba31514baa3f927`。已在迁移后的隔离库验证旧镜像可启动并完成普通及流式 Messages 请求。
 
-## 观察与回退
-
-发布时尚未完成 24 小时观察。跟踪 5xx、延迟、重启、转发质量窗口和账本积压。四个旧只读会话仍需单独安排数据库维护，后续并发建索引前再次检查老快照。不要因清理这些会话直接重启生产库。
-
-出现版本回归时，先比对线上配置与 revision `70`，保留发布后的有效业务变更。用相同 chart 和核对过的配置将镜像切回 `registry.allcam.org/litellm/litellm:v1.112.3-custom.b6d721effe2@sha256:179f009dbc62d7b3dee67e334b35a1de728c4271ac5c0f4acba31514baa3f927`。保持应用迁移关闭，复核四副本、三类请求、计费和转发统计。保留新 schema 和新增消费记录，不用旧备份覆盖生产库。
+导出当前 values，与 revision `70` 对照，保留有效业务变更和应用迁移开关。更新镜像及发布标记，使用同一 chart 预演后执行 `helm upgrade --atomic --wait`。保留新 schema 和新增消费记录。重新验证四个副本、三类请求、计费及转发统计。
