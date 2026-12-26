@@ -389,22 +389,11 @@ async def _estimate_hold(
         raw_body=raw_body,
         path_params=path_params,
     )
+    reservation_cost, input_cost = _bound(request_body, route, llm_router, input_token_counts, path_params)
     return _HoldEstimate(
         input_token_counts=input_token_counts,
-        reservation_cost=estimate_request_max_cost(
-            request_body=request_body,
-            route=route,
-            llm_router=llm_router,
-            input_token_counts=input_token_counts,
-            path_params=path_params,
-        ),
-        input_cost=estimate_request_input_cost(
-            request_body=request_body,
-            route=route,
-            llm_router=llm_router,
-            input_token_counts=input_token_counts,
-            path_params=path_params,
-        ),
+        reservation_cost=reservation_cost,
+        input_cost=input_cost,
     )
 
 
@@ -1351,9 +1340,19 @@ class _ModelShapes:
     shapes: tuple[_CostShape, ...]
     rows: tuple[Mapping[str, object], ...]
     serving: tuple[_ServingDeployment, ...]
+    max_input_tokens: int | None = None
 
 
 _NO_SHAPES: Final = _ModelShapes(shapes=(), rows=(), serving=())
+
+
+def _held_input_tokens(counted: int | None, window: int | None, route: str, body: Mapping[str, object]) -> int | None:
+    if counted is None or window is None or window <= 0 or counted <= window:
+        return counted
+    if _output_cap_surface(route, body) != "responses":
+        return counted
+    verbose_proxy_logger.warning("Responses budget reservation capped input tokens from %d to %d", counted, window)
+    return window
 
 
 def _bound(
@@ -1374,7 +1373,9 @@ def _bound(
     document: Final = _BoundDocument(
         models=tuple(
             _BoundModel(
-                counted_input=_model_input_tokens(request_body, model, input_token_counts),
+                counted_input=_held_input_tokens(
+                    _model_input_tokens(request_body, model, input_token_counts), shapes.max_input_tokens, route, body
+                ),
                 **_output_caps(body, route, shapes.serving, llm_router),
                 shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
             )
@@ -1427,10 +1428,13 @@ def _hold_for_row(
     input_tokens: int | None,
 ) -> tuple[float | None, float | None]:
     deployment_rows: Final = _deployment_price_rows(model_info)
+    body: Final = _WINDOW_OBJECT.validate_python(request_body)
     document: Final = _BoundDocument(
         models=(
             _BoundModel(
-                counted_input=input_tokens,
+                counted_input=_held_input_tokens(
+                    input_tokens, _to_int(model_info.get("max_input_tokens")), route, body
+                ),
                 **caps,
                 shapes=(
                     _CostShape(
@@ -1441,7 +1445,7 @@ def _hold_for_row(
                 ),
             ),
         ),
-        request=_request_caps(_WINDOW_OBJECT.validate_python(request_body), route),
+        request=_request_caps(body, route),
     )
     return model_cost_inputs.bound(document, (model_info, *deployment_rows))
 
@@ -1533,6 +1537,7 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
     deployment_refs: Final = tuple(range(len(base_rows), len(base_rows) + len(deployment_rows)))
     first_tier: Final = len(base_rows) + len(deployment_rows)
     return _ModelShapes(
+        max_input_tokens=_to_int(base_info.get("max_input_tokens")),
         shapes=(
             _CostShape(flat=flat, tiers=None, deployments=deployment_refs),
             *(

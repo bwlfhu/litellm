@@ -422,6 +422,15 @@ async def test_handle_authentication_error_genuine_auth_failure_stays_401(auth_e
     assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED
 
 
+@pytest.mark.parametrize("scope", ["Key", "key"])
+def test_key_budget_error_explains_temporary_holds_without_exposing_the_key(scope: str) -> None:
+    error: Final = BudgetExceededError(current_cost=10, max_budget=10, entity_type=scope, entity_id="private-id")
+    response: Final = _as_proxy_exception(error)
+    assert response.message.startswith(error.message)
+    assert "in-flight" in response.message
+    assert "private-id" not in response.message
+
+
 @pytest.mark.asyncio
 async def test_handle_authentication_error_budget_exceeded():
     handler = UserAPIKeyAuthExceptionHandler()

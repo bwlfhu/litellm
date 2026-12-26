@@ -26,6 +26,43 @@ CL100K_MODEL: Final = "gpt-4"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_raw_body", [True, False])
+@pytest.mark.parametrize("tool_output", [True, False])
+async def test_responses_hold_counts_each_image_not_its_encoding_and_keeps_text(
+    with_raw_body: bool, tool_output: bool
+) -> None:
+    async def count(size: int, images: int, text: str) -> int:
+        image: Final = {"type": "input_image", "image_url": "data:image/png;base64," + "YWJj" * size}
+        parts: Final = [{"type": "input_text", "text": text}, *([image] * images)]
+        item: Final = (
+            {"type": "function_call_output", "output": parts} if tool_output else {"role": "user", "content": parts}
+        )
+        body: Final = {"input": [item]}
+        raw: Final = json.dumps(body).encode()
+        result: Final = await count_input_tokens(body, raw if with_raw_body else None, (CL100K_MODEL,))
+        assert json.dumps(body).encode() == raw
+        assert result[CL100K_MODEL] == count_input_tokens_for_model(body, CL100K_MODEL)
+        return result[CL100K_MODEL]
+
+    single: Final = await count(128, 1, "hello")
+    assert await count(8_192, 1, "hello") == single
+    assert await count(128, 2, "hello") > single
+    assert await count(128, 1, "hello " * 100) > single
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["reasoning", "compaction"])
+async def test_opaque_state_reserves_decoded_size_independent_of_ciphertext_tokenization(kind: str) -> None:
+    async def count(encoded: str) -> int:
+        body: Final = {"input": [{"type": kind, "encrypted_content": encoded}, {"role": "user", "content": "hello"}]}
+        counts: Final = await count_input_tokens(body, json.dumps(body).encode(), (CL100K_MODEL,))
+        return counts[CL100K_MODEL]
+
+    short: Final = await count("YWJj")
+    assert await count("YWJj" * 1025) == await count("AAAA" * 1025) == short + 3 * 1024
+
+
+@pytest.mark.asyncio
 async def test_large_input_is_still_counted() -> None:
     request_body: Final = {
         "model": CL100K_MODEL,

@@ -39,15 +39,13 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
+    estimate_media_block_tokens,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
 )
-from litellm.responses.litellm_completion_transformation.compaction_items import (
-    billable_input_since_newest_compaction,
-    holds_compaction_summary,
-)
+from litellm.responses.litellm_completion_transformation.compaction_items import billable_input_since_newest_compaction
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -108,11 +106,12 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    if _requires_structured_count(request_body.get("input")):
+        return await asyncio.to_thread(_count_input_tokens_for_models, request_body, models, served_models)
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
-            raw_body=counted_raw_body,
+            raw_body=raw_body,
             tokenizer=tokenizer,
             models=tuple(model for model, selected in tokenizers if selected == tokenizer),
             served_models=served_models,
@@ -276,6 +275,33 @@ def _as_object(value: object) -> object:
     return value
 
 
+def _opaque_content(item: object) -> str | None:
+    fields: Final = as_str_mapping(item)
+    if fields is None or fields.get("type") not in ("reasoning", "compaction"):
+        return None
+    content: Final = fields.get("encrypted_content")
+    return content if isinstance(content, str) and content else None
+
+
+def _requires_structured_count(value: object) -> bool:
+    items: Final = as_object_list(value)
+    if not items:
+        return False
+    return any(map(_opaque_content, items)) or bool(split_media_for_tpm(value)[1])
+
+
+def _count_input_items(value: object, model: str) -> int:
+    projected, media = split_media_for_tpm(billable_input_since_newest_compaction(value))
+    media_tokens: Final = sum(estimate_media_block_tokens(block, (model,), None) for block in media)
+    items: Final = as_object_list(projected) or ()
+    opaque: Final = tuple(filter(None, map(_opaque_content, items)))
+    if not opaque:
+        return _count_text_tokens(model, projected) + media_tokens
+    text: Final = [{**str_keyed(item), "encrypted_content": ""} if _opaque_content(item) else item for item in items]
+    opaque_tokens: Final = sum((len(content) * 3 + 3) // 4 for content in opaque)
+    return _count_text_tokens(model, text) + media_tokens + opaque_tokens
+
+
 def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
     try:
         if "messages" in request_body:
@@ -296,9 +322,7 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
-            return _count_text_tokens(
-                model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
-            )
+            return _count_input_items(request_body.get("input"), model)
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))
             document_tokens: Final = _count_text_tokens(

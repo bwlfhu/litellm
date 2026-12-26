@@ -18,9 +18,9 @@ from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.proxy import proxy_server
-from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -34,13 +34,13 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
     _get_team_member_budget_counter,
-    input_cost_for_cost_info,
-    max_cost_for_cost_info,
     count_request_input_tokens,
     customer_window_counters,
     estimate_request_input_cost,
     estimate_request_max_cost,
     get_budget_window_start,
+    input_cost_for_cost_info,
+    max_cost_for_cost_info,
     reconcile_budget_reservation,
     reserve_budget_for_request,
 )
@@ -1584,6 +1584,47 @@ def test_a_cached_content_name_on_a_chat_or_responses_body_leaves_the_hold_uncha
     assert named == pytest.approx(plain)
 
 
+@pytest.mark.parametrize("route", ["/responses", "/v1/responses", "/openai/v1/responses", "/v1/responses/compact"])
+def test_responses_hold_and_floor_use_the_widest_routable_input_window(route: str) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "windowed",
+                "litellm_params": {"model": f"openai/window-{window}", "api_key": "k"},
+                "model_info": {
+                    "id": f"window-{window}",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "max_input_tokens": window,
+                },
+            }
+            for window in (10_000, 20_000)
+        ]
+    )
+    body: Final = {"model": "windowed", "input": "hello", "max_output_tokens": 100}
+    for estimate in (estimate_request_max_cost, estimate_request_input_cost):
+        full: Final = estimate(body, route, router, input_token_counts={"windowed": 20_000})
+        oversized: Final = estimate(body, route, router, input_token_counts={"windowed": 80_000_000})
+        small: Final = estimate(body, route, router, input_token_counts={"windowed": 10_000})
+        assert full is not None and small is not None
+        assert full - small == pytest.approx(10)
+        assert oversized == pytest.approx(full)
+
+
+@pytest.mark.parametrize(
+    ("route", "window", "expected"),
+    [("/responses", 1000, 1000), ("/responses", None, 3000), ("/responses", 0, 3000), ("/embeddings", 1000, 3000)],
+)
+def test_reservation_only_caps_single_responses_inputs_with_known_windows(
+    route: str, window: int | None, expected: int
+) -> None:
+    prices: Final = {"max_input_tokens": window, "input_cost_per_token": 0.01, "output_cost_per_token": 0.02}
+    body: Final = {"input": ["first", "second"]}
+    assert input_cost_for_cost_info(body, route, prices, 3000) == pytest.approx(expected * 0.01)
+    if route == "/responses":
+        assert max_cost_for_cost_info(body, route, prices, 100, 2, 3000) == pytest.approx(expected * 0.01 + 4)
+
+
 def _priced_responses_router() -> Router:
     return Router(
         model_list=[
@@ -2235,6 +2276,20 @@ def test_priced_model_the_provider_resolver_rejects_still_gets_a_full_hold(monke
             5,
         ),
         ("responses-decoy-max-tokens-only", {"model": "priced-model", "input": "hi", "max_tokens": 1}, 1),
+        (
+            "responses-image",
+            {
+                "model": "priced-model",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": "data:image/png;base64," + "YWJj" * 8_192}],
+                    }
+                ],
+                "max_output_tokens": 2000,
+            },
+            3,
+        ),
     ],
 )
 async def test_responses_concurrent_reservations_enforce_max_budget(

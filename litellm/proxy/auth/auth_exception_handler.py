@@ -53,8 +53,13 @@ else:
 def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = EMPTY_MAPPING) -> ProxyException:
     """Convert an authentication failure into the ProxyException the client receives."""
     if isinstance(e, litellm.BudgetExceededError):
+        hint: Final = (
+            " The current cost may include temporary reservations for in-flight requests."
+            if e.entity_type in ("Key", "key")
+            else ""
+        )
         return ProxyException(
-            message=e.message,
+            message=e.message + hint,
             type=ProxyErrorTypes.budget_exceeded,
             param=None,
             code=getattr(e, "status_code", status.HTTP_429_TOO_MANY_REQUESTS),
