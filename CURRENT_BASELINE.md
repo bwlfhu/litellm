@@ -1,14 +1,14 @@
 # LiteLLM 生产基线
 
-本机 K3s 的命名空间、Helm release 和 Deployment 均为 `litellm`。生产使用 **LiteLLM v1.114.2**，于 2026 年 12 月 23 日 00:53:27 北京时间完成滚动发布。
+本机 K3s 的命名空间、Helm release 和 Deployment 均为 `litellm`。生产使用 **LiteLLM v1.114.2**，于 2026 年 12 月 26 日 17:37:50 北京时间完成预算预占修复的滚动发布。
 
 | 项目 | 当前值 |
 | --- | --- |
 | 维护分支 | `mainline` |
-| 运行代码 | `56dc8f2663c46b8fae2541c5e873d8d5a24a77c6` |
+| 运行代码 | `8883fac317f5756110d34ac1fe404622d9a2b8a7` |
 | 官方 tag | `v1.114.2`，提交 `262abf4f94f480c68fa062ce63c3765d0ed68903` |
-| 生产镜像 | `registry.allcam.org/litellm/litellm:v1.114.2-custom.56dc8f2663c@sha256:4482265d92134fabe855da9c20c19618426fab06874d210c5764c80a1091362a` |
-| Helm | `litellm-helm 1.91.1`，revision `71` |
+| 生产镜像 | `registry.allcam.org/litellm/litellm:v1.114.2-custom.8883fac317f@sha256:16626c78d2023fb2d1fdf8f42b53cfd82785335d70bfe716e4f75b97c7347f6f` |
+| Helm | `litellm-helm 1.91.1`，revision `72` |
 | 滚动策略 | 4 个副本，`maxUnavailable=0`，`maxSurge=1` |
 | 数据库 | PostgreSQL，278 项迁移成功。独立执行迁移，`migrationJob.enabled=false`，`DISABLE_SCHEMA_UPDATE=true`，`LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS=true` |
 | 计费与统计 | `general_settings.use_spend_logs_ledger=true`，共享协调 Redis，`LITELLM_FORWARDING_WORKERS=4` |
@@ -24,6 +24,8 @@ kubectl -n litellm get pods -l app.kubernetes.io/instance=litellm
 ## 当前定制
 
 代理保留路由统计、模型异常状态、转发质量 v2 和 v1 兼容接口。Responses 保留协作内容处理、加密内容的部署绑定及工具历史。Messages 保留流式失败状态与用量处理。上下文声明和未计费断连的预算释放继续生效。
+
+Responses 的输入预占按模型组已知的最大输入窗口封顶。图片、音频和工具结果中的媒体单独估算，加密状态按编码长度估算。预算检查包含在途请求的预占，结算仍以实际用量为准。
 
 显式 `thinking.type=disabled` 不再被定制逻辑改为 `adaptive` 或自动追加推理强度。启用的 Gemini 4 部署使用官方 `gemini` 提供方和 `/v1beta`，不需要本地协议补丁。
 
